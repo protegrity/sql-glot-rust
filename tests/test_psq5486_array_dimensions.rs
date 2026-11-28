@@ -52,3 +52,29 @@ fn postgres_subscripts_parenthesise_a_non_column_base() {
         "SELECT LIST(id)[2] FROM t"
     );
 }
+
+#[test]
+fn postgres_chained_subscripts_stay_together() {
+    validate("SELECT a[1][2] FROM t", "SELECT a[1][2] FROM t");
+    validate(
+        "SELECT ARRAY_AGG(a)[1][2] FROM t",
+        "SELECT (ARRAY_AGG(a))[1][2] FROM t",
+    );
+}
+
+#[test]
+#[ignore = "requires psql connected to PostgreSQL via the standard PG environment variables"]
+fn postgres_chained_subscripts_return_the_selected_element() {
+    let sql = "WITH t AS (SELECT CAST('{{10,20},{30,40}}' AS INT[]) AS a) SELECT a[1][2] FROM t";
+    let generated = generate(&parse(sql, Dialect::Postgres).unwrap(), Dialect::Postgres);
+    let result = std::process::Command::new("psql")
+        .args(["-XAtw", "-v", "ON_ERROR_STOP=1", "-c", &generated])
+        .output()
+        .expect("run psql");
+    assert!(
+        result.status.success(),
+        "{generated}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "20");
+}

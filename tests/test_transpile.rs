@@ -1993,6 +1993,32 @@ fn test_groups_window_frame() {
     validate_identity("SELECT groups FROM t");
 }
 
+#[test]
+fn groups_in_cte_column_list() {
+    validate_identity("WITH c(groups) AS (SELECT 1) SELECT groups FROM c");
+}
+
+#[test]
+fn groups_frame_extends_named_window() {
+    validate_identity("SELECT SUM(n) OVER (w GROUPS CURRENT ROW) FROM t WINDOW w AS (ORDER BY k)");
+}
+
+#[test]
+fn groups_frame_exclusion_is_not_silently_removed() {
+    for frame in ["CURRENT ROW", "BETWEEN 1 PRECEDING AND CURRENT ROW"] {
+        for exclusion in ["CURRENT ROW", "GROUP", "TIES", "NO OTHERS"] {
+            let sql = format!(
+                "SELECT SUM(n) OVER (ORDER BY k GROUPS {frame} EXCLUDE {exclusion}) FROM t"
+            );
+            let err = transpile(&sql, Dialect::Postgres, Dialect::Postgres).unwrap_err();
+            assert!(
+                matches!(err, SqlglotError::ParserError { ref message } if message.contains("EXCLUDE")),
+                "{err}"
+            );
+        }
+    }
+}
+
 // ── Math typed functions ──
 
 #[test]
@@ -2014,7 +2040,6 @@ fn test_typed_math_functions_identity() {
 
 #[test]
 fn test_typed_log_base_argument() {
-    // LOG(base, expr) is the order every dialect reads, so it must survive a transpile.
     validate_with_dialect(
         "SELECT LOG(2, 8) FROM t",
         "SELECT LOG(2, 8) FROM t",
@@ -2027,6 +2052,24 @@ fn test_typed_log_base_argument() {
         Dialect::Postgres,
         Dialect::Ansi,
     );
+    for dialect in [Dialect::Tsql, Dialect::Fabric, Dialect::BigQuery] {
+        validate_with_dialect(
+            "SELECT LOG(8, 2)",
+            "SELECT LOG(2, 8)",
+            dialect,
+            Dialect::Postgres,
+        );
+        validate_with_dialect(
+            "SELECT LOG(2, 8)",
+            "SELECT LOG(8, 2)",
+            Dialect::Postgres,
+            dialect,
+        );
+
+        let ast = parse("SELECT LOG(8, 2)", dialect).unwrap();
+        let result = sqlglot_rust::executor::execute_statement(&ast, &Default::default()).unwrap();
+        assert_eq!(result.rows[0][0], sqlglot_rust::executor::Value::Float(3.0));
+    }
 }
 
 #[test]

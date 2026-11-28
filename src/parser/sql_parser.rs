@@ -621,7 +621,6 @@ impl Parser {
                 | TokenType::Unpivot
                 | TokenType::Sets
                 | TokenType::Range
-                | TokenType::Groups
                 | TokenType::Conflict
                 | TokenType::Unnest
                 | TokenType::Text
@@ -698,7 +697,6 @@ impl Parser {
                 | TokenType::Group
                 | TokenType::Order
                 | TokenType::Range
-                | TokenType::Groups
         );
         if !is_name_like {
             return Ok(None);
@@ -790,7 +788,6 @@ impl Parser {
                 | TokenType::Unpivot
                 | TokenType::Rows
                 | TokenType::Range
-                | TokenType::Groups
                 | TokenType::Values
         ) {
             let t = self.advance().clone();
@@ -8301,12 +8298,9 @@ impl Parser {
             // Check if it's actually a keyword we need
             if matches!(
                 self.peek_type(),
-                TokenType::RParen
-                    | TokenType::Partition
-                    | TokenType::Order
-                    | TokenType::Rows
-                    | TokenType::Range
-            ) {
+                TokenType::RParen | TokenType::Partition | TokenType::Order
+            ) || self.window_frame_kind().is_some()
+            {
                 Some(name)
             } else {
                 self.pos = saved;
@@ -8344,11 +8338,9 @@ impl Parser {
             vec![]
         };
 
-        let frame = if matches!(
-            self.peek_type(),
-            TokenType::Rows | TokenType::Range | TokenType::Groups
-        ) {
-            Some(self.parse_window_frame()?)
+        let frame = if let Some(kind) = self.window_frame_kind() {
+            self.advance();
+            Some(self.parse_window_frame(kind)?)
         } else {
             None
         };
@@ -8361,61 +8353,48 @@ impl Parser {
         })
     }
 
-    fn parse_window_frame(&mut self) -> Result<WindowFrame> {
-        let kind = if self.match_token(TokenType::Rows) {
-            WindowFrameKind::Rows
-        } else if self.match_token(TokenType::Range) {
-            WindowFrameKind::Range
-        } else if self.match_token(TokenType::Groups) {
-            WindowFrameKind::Groups
-        } else {
-            WindowFrameKind::Rows
-        };
-
-        if self.match_keyword("BETWEEN") {
-            let start = self.parse_window_frame_bound()?;
-            self.expect(TokenType::And)?;
-            let end = self.parse_window_frame_bound()?;
-            // SQL:2011 / DuckDB frame exclusion clause:
-            //   `EXCLUDE CURRENT ROW | EXCLUDE GROUP | EXCLUDE TIES |
-            //    EXCLUDE NO OTHERS`. Swallow opaquely; we don't model it.
-            if self.check_keyword("EXCLUDE") {
-                self.advance();
-                if self.check_keyword("CURRENT") {
-                    self.advance();
-                    let _ = self.match_keyword("ROW");
-                } else if self.check_keyword("NO") {
-                    self.advance();
-                    let _ = self.match_keyword("OTHERS");
-                } else if self.check_keyword("GROUP") || self.check_keyword("TIES") {
-                    self.advance();
-                }
+    fn window_frame_kind(&self) -> Option<WindowFrameKind> {
+        let token = self.peek();
+        match token.token_type {
+            TokenType::Rows => Some(WindowFrameKind::Rows),
+            TokenType::Range => Some(WindowFrameKind::Range),
+            // GROUPS is an ordinary identifier outside this window-frame position.
+            TokenType::Identifier
+                if token.quote_char == '\0' && token.value.eq_ignore_ascii_case("GROUPS") =>
+            {
+                Some(WindowFrameKind::Groups)
             }
-            Ok(WindowFrame {
-                kind,
-                start,
-                end: Some(end),
-            })
-        } else {
-            let start = self.parse_window_frame_bound()?;
-            if self.check_keyword("EXCLUDE") {
-                self.advance();
-                if self.check_keyword("CURRENT") {
-                    self.advance();
-                    let _ = self.match_keyword("ROW");
-                } else if self.check_keyword("NO") {
-                    self.advance();
-                    let _ = self.match_keyword("OTHERS");
-                } else if self.check_keyword("GROUP") || self.check_keyword("TIES") {
-                    self.advance();
-                }
-            }
-            Ok(WindowFrame {
-                kind,
-                start,
-                end: None,
-            })
+            _ => None,
         }
+    }
+
+    fn parse_window_frame(&mut self, kind: WindowFrameKind) -> Result<WindowFrame> {
+        let between = self.match_keyword("BETWEEN");
+        let start = self.parse_window_frame_bound()?;
+        let end = if between {
+            self.expect(TokenType::And)?;
+            Some(self.parse_window_frame_bound()?)
+        } else {
+            None
+        };
+        if self.match_keyword("EXCLUDE") {
+            if kind == WindowFrameKind::Groups {
+                return Err(SqlglotError::ParserError {
+                    message: "EXCLUDE on GROUPS window frames is not supported".into(),
+                });
+            }
+            // Keep the existing permissive handling of ROWS/RANGE exclusions.
+            if self.check_keyword("CURRENT") {
+                self.advance();
+                let _ = self.match_keyword("ROW");
+            } else if self.check_keyword("NO") {
+                self.advance();
+                let _ = self.match_keyword("OTHERS");
+            } else if self.check_keyword("GROUP") || self.check_keyword("TIES") {
+                self.advance();
+            }
+        }
+        Ok(WindowFrame { kind, start, end })
     }
 
     fn parse_window_frame_bound(&mut self) -> Result<WindowFrameBound> {
@@ -9560,7 +9539,7 @@ impl Parser {
                     // aggregate-specific clauses (otherwise we lose them).
                     if final_order_by.is_empty()
                         && !within_group
-                        && let Some(typed) = Self::try_typed_function(&name, args.clone(), distinct)
+                        && let Some(typed) = self.try_typed_function(&name, args.clone(), distinct)
                     {
                         return Ok(typed);
                     }
@@ -10295,7 +10274,7 @@ impl Parser {
     /// Try to construct a typed function expression from a parsed function call.
     /// Returns `None` if the function name is not recognized, falling back to
     /// the generic `Expr::Function`.
-    fn try_typed_function(name: &str, args: Vec<Expr>, distinct: bool) -> Option<Expr> {
+    fn try_typed_function(&self, name: &str, args: Vec<Expr>, distinct: bool) -> Option<Expr> {
         let upper = name.to_uppercase();
         let tf = match upper.as_str() {
             // ── Date/Time ──────────────────────────────────────────
@@ -10838,14 +10817,20 @@ impl Parser {
                 }
             }
             "LOG" => {
-                // Two-argument LOG is LOG(base, expr).
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 match it.next() {
-                    Some(expr) => TypedFunction::Log {
-                        expr: Box::new(expr),
-                        base: Some(Box::new(first)),
-                    },
+                    Some(second) => {
+                        let (expr, base) = if crate::dialects::log_value_first(self.dialect) {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        TypedFunction::Log {
+                            expr: Box::new(expr),
+                            base: Some(Box::new(base)),
+                        }
+                    }
                     None => TypedFunction::Log {
                         expr: Box::new(first),
                         base: None,

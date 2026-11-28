@@ -2715,12 +2715,14 @@ impl Generator {
                 self.write(name);
             }
             Expr::ArrayIndex { expr, index } => {
-                // PostgreSQL needs parentheses around any base that is not a plain
-                // column: `ARRAY_AGG(id)[1]` is a syntax error, `(ARRAY_AGG(id))[1]` is not.
+                // Wrap the expression under the first subscript, never split a[1][2].
                 let wrap = matches!(
                     self.dialect,
                     Some(Dialect::Postgres) | Some(Dialect::Redshift)
-                ) && !matches!(**expr, Expr::Column { .. } | Expr::Nested(_));
+                ) && !matches!(
+                    **expr,
+                    Expr::Column { .. } | Expr::Nested(_) | Expr::ArrayIndex { .. }
+                );
                 if wrap {
                     self.write("(");
                 }
@@ -2800,7 +2802,7 @@ impl Generator {
     fn gen_window_spec(&mut self, spec: &WindowSpec) {
         if let Some(wref) = &spec.window_ref {
             self.write(wref);
-            if !spec.partition_by.is_empty() || !spec.order_by.is_empty() || spec.frame.is_some() {
+            if !spec.partition_by.is_empty() || !spec.order_by.is_empty() {
                 self.write(" ");
             }
         }
@@ -3741,19 +3743,20 @@ impl Generator {
                 self.write(")");
             }
             TypedFunction::Log { expr, base } => {
+                self.write_keyword("LOG(");
                 if let Some(b) = base {
-                    // LOG(base, expr) on every dialect that takes two arguments.
-                    self.write_keyword("LOG(");
-                    self.gen_expr(b);
+                    let (first, second) = if dialect.is_some_and(crate::dialects::log_value_first) {
+                        (expr, b)
+                    } else {
+                        (b, expr)
+                    };
+                    self.gen_expr(first);
                     self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
+                    self.gen_expr(second);
                 } else {
-                    // LOG(expr) — ln in Postgres, log10 in most others
-                    self.write_keyword("LOG(");
                     self.gen_expr(expr);
-                    self.write(")");
                 }
+                self.write(")");
             }
             TypedFunction::Ln { expr } => {
                 self.write_keyword("LN(");
