@@ -600,7 +600,7 @@ pub struct AlterTableStatement {
 | `Parameter` | `(String)` | `$1`, `?`, `:name` |
 | `TypeExpr` | `(DataType)` | Used in DDL contexts |
 | `Alias` | `{ expr, name }` | `expr AS alias` |
-| `ArrayIndex` | `{ expr, index }` | `arr[0]` |
+| `ArrayIndex` | `{ expr, index }` | `arr[0]`; PostgreSQL: `(ARRAY_AGG(x))[1]`, `matrix[1][2]` |
 | `JsonAccess` | `{ expr, path, as_text }` | `data->'key'`, `data->>'key'` |
 | `Lambda` | `{ params, body }` | `x -> x + 1` |
 | `Default` | — | `DEFAULT` |
@@ -750,7 +750,7 @@ function renaming.
 | `Ceil` | `{ expr }` | `CEIL(x)` / `CEILING(x)` |
 | `Floor` | `{ expr }` | `FLOOR(x)` |
 | `Round` | `{ expr, decimals? }` | `ROUND(x, 2)` |
-| `Log` | `{ expr, base? }` | `LOG(x)` |
+| `Log` | `{ expr, base? }` | `LOG(x)`; `LOG(base, x)` in PostgreSQL, `LOG(x, base)` in T-SQL, Fabric and BigQuery |
 | `Ln` | `{ expr }` | `LN(x)` |
 | `Pow` | `{ base, exponent }` | `POW(x, 2)` / `POWER(x, 2)` |
 | `Sqrt` | `{ expr }` | `SQRT(x)` |
@@ -938,6 +938,9 @@ pub enum WindowFrameBound {
     Following(Option<Box<Expr>>),   // None = UNBOUNDED FOLLOWING
 }
 ```
+
+`GROUPS` can follow `ORDER BY` or a named window, as in `OVER (w GROUPS CURRENT ROW)`.
+The parser rejects `EXCLUDE` on `GROUPS` frames because the AST cannot represent the exclusion.
 
 ### InsertSource / OnConflict
 

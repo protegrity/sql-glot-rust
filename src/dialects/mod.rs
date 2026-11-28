@@ -292,6 +292,10 @@ pub(crate) fn is_tsql_family(d: Dialect) -> bool {
     matches!(d, Dialect::Tsql | Dialect::Fabric)
 }
 
+pub(crate) fn log_value_first(d: Dialect) -> bool {
+    is_tsql_family(d) || d == Dialect::BigQuery
+}
+
 /// Returns `true` when `name` (case-insensitive) is a T-SQL reserved keyword
 /// that must be quoted with square brackets when used as an identifier
 /// (e.g. as a column alias, table alias, or column name).
