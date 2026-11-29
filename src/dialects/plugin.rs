@@ -614,6 +614,15 @@ fn transform_statement_plugin(statement: &mut Statement, target: &DialectRef) {
 
 /// Transform an expression using plugin-aware rules.
 fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
+    transform_expr_plugin_in_scope(expr, target, super::ExprScope::Dialect)
+}
+
+fn transform_expr_plugin_in_scope(
+    expr: Expr,
+    target: &DialectRef,
+    scope: super::ExprScope,
+) -> Expr {
+    let recurse = |e| transform_expr_plugin_in_scope(e, target, scope);
     // Let the plugin have first shot at transforming the whole expression
     if let Some(plugin) = target.as_plugin()
         && let Some(transformed) = plugin.transform_expr(&expr)
@@ -632,13 +641,13 @@ fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
                     // Plugin wants to rename this function — convert to Expr::Function
                     let args = typed_function_args(&func)
                         .into_iter()
-                        .map(|a| transform_expr_plugin(a, target))
+                        .map(recurse)
                         .collect();
                     return Expr::Function {
                         name: new_name,
                         args,
                         distinct: false,
-                        filter: filter.map(|f| Box::new(transform_expr_plugin(*f, target))),
+                        filter: filter.map(|f| Box::new(recurse(*f))),
                         over,
                         order_by: vec![],
                         within_group: false,
@@ -647,8 +656,10 @@ fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
             }
             // No rename — recurse into children
             Expr::TypedFunction {
-                func: func.transform_children(&|e| transform_expr_plugin(e, target)),
-                filter: filter.map(|f| Box::new(transform_expr_plugin(*f, target))),
+                func: func.transform_children_shallow(&|e| {
+                    transform_expr_plugin_in_scope(e, target, super::ExprScope::TypedOperand)
+                }),
+                filter: filter.map(|f| Box::new(recurse(*f))),
                 over,
             }
         }
@@ -662,26 +673,23 @@ fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
             within_group,
         } => {
             let new_name = target.map_function_name(&name);
-            let new_args: Vec<Expr> = args
-                .into_iter()
-                .map(|a| transform_expr_plugin(a, target))
-                .collect();
+            let new_args: Vec<Expr> = args.into_iter().map(recurse).collect();
             Expr::Function {
                 name: new_name,
                 args: new_args,
                 distinct,
-                filter: filter.map(|f| Box::new(transform_expr_plugin(*f, target))),
+                filter: filter.map(|f| Box::new(recurse(*f))),
                 over,
                 order_by,
                 within_group,
             }
         }
         Expr::Cast { expr, data_type } => Expr::Cast {
-            expr: Box::new(transform_expr_plugin(*expr, target)),
+            expr: Box::new(recurse(*expr)),
             data_type: target.map_data_type(&data_type),
         },
         Expr::TryCast { expr, data_type } => Expr::TryCast {
-            expr: Box::new(transform_expr_plugin(*expr, target)),
+            expr: Box::new(recurse(*expr)),
             data_type: target.map_data_type(&data_type),
         },
         Expr::ILike {
@@ -692,31 +700,35 @@ fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
         } if !target.supports_ilike() => Expr::Like {
             expr: Box::new(Expr::TypedFunction {
                 func: crate::ast::TypedFunction::Lower {
-                    expr: Box::new(transform_expr_plugin(*expr, target)),
+                    expr: Box::new(recurse(*expr)),
                 },
                 filter: None,
                 over: None,
             }),
             pattern: Box::new(Expr::TypedFunction {
                 func: crate::ast::TypedFunction::Lower {
-                    expr: Box::new(transform_expr_plugin(*pattern, target)),
+                    expr: Box::new(recurse(*pattern)),
                 },
                 filter: None,
                 over: None,
             }),
             negated,
-            escape,
+            escape: if scope == super::ExprScope::TypedOperand {
+                escape.map(|e| Box::new(recurse(*e)))
+            } else {
+                escape
+            },
         },
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(transform_expr_plugin(*left, target)),
+            left: Box::new(recurse(*left)),
             op,
-            right: Box::new(transform_expr_plugin(*right, target)),
+            right: Box::new(recurse(*right)),
         },
         Expr::UnaryOp { op, expr } => Expr::UnaryOp {
             op,
-            expr: Box::new(transform_expr_plugin(*expr, target)),
+            expr: Box::new(recurse(*expr)),
         },
-        Expr::Nested(inner) => Expr::Nested(Box::new(transform_expr_plugin(*inner, target))),
+        Expr::Nested(inner) => Expr::Nested(Box::new(recurse(*inner))),
         Expr::Column {
             table,
             name,
@@ -740,7 +752,7 @@ fn transform_expr_plugin(expr: Expr, target: &DialectRef) -> Expr {
                 table_quote_style: new_tqs,
             }
         }
-        other => other,
+        other => scope.map_remaining_children(other, &recurse),
     }
 }
 

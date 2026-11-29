@@ -461,6 +461,39 @@ fn test_custom_expr_transform() {
     assert_eq!(result, "SELECT FALSE FROM t");
 }
 
+#[test]
+fn nested_typed_operands_visit_each_plugin_node_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDialect(Arc<AtomicUsize>);
+
+    impl DialectPlugin for CountingDialect {
+        fn name(&self) -> &str {
+            "count_typed_operands"
+        }
+
+        fn transform_expr(&self, expr: &Expr) -> Option<Expr> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            matches!(expr, Expr::Number(n) if n == "0").then_some(Expr::Boolean(false))
+        }
+    }
+
+    let visits = Arc::new(AtomicUsize::new(0));
+    register_dialect(CountingDialect(visits.clone()));
+    let target = DialectRef::custom("count_typed_operands");
+    for depth in [1, 3, 5] {
+        let expr = (0..depth).fold("CASE WHEN 0 THEN a ELSE b END".to_owned(), |arg, _| {
+            format!("REPLACE({arg}, 'a', 'b')")
+        });
+        let sql = format!("SELECT {expr}");
+        visits.store(0, Ordering::Relaxed);
+        let output = transpile_ext(&sql, &Dialect::Ansi.into(), &target).unwrap();
+        assert_eq!(output, sql.replace("WHEN 0", "WHEN FALSE"));
+        assert_eq!(visits.load(Ordering::Relaxed), 4 + 3 * depth);
+    }
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Statement-level transform hook
 // ═════════════════════════════════════════════════════════════════════════════

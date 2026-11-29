@@ -1448,8 +1448,30 @@ fn is_numeric_literal(expr: &Expr) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprScope {
+    Dialect,
+    TypedOperand,
+}
+
+impl ExprScope {
+    fn map_remaining_children(self, expr: Expr, recurse: &dyn Fn(Expr) -> Expr) -> Expr {
+        // Typed operands historically used Expr::transform, which also visits
+        // containers such as CASE. Keep that coverage local to those operands.
+        match self {
+            Self::TypedOperand => expr.transform_children_shallow(recurse),
+            Self::Dialect => expr,
+        }
+    }
+}
+
 /// Transform an expression for the target dialect.
 fn transform_expr(expr: Expr, target: Dialect) -> Expr {
+    transform_expr_in_scope(expr, target, ExprScope::Dialect)
+}
+
+fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Expr {
+    let recurse = |e| transform_expr_in_scope(e, target, scope);
     match expr {
         // Map function names across dialects
         Expr::Function {
@@ -1462,15 +1484,12 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
             within_group,
         } => {
             let new_name = map_function_name(&name, target);
-            let new_args: Vec<Expr> = args
-                .into_iter()
-                .map(|a| transform_expr(a, target))
-                .collect();
+            let new_args: Vec<Expr> = args.into_iter().map(recurse).collect();
             Expr::Function {
                 name: new_name,
                 args: new_args,
                 distinct,
-                filter: filter.map(|f| Box::new(transform_expr(*f, target))),
+                filter: filter.map(|f| Box::new(recurse(*f))),
                 over,
                 order_by,
                 within_group,
@@ -1479,10 +1498,10 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
         // Recurse into typed function child expressions, with special handling
         // for date/time formatting functions that need format string conversion
         Expr::TypedFunction { func, filter, over } => {
-            let transformed_func = transform_typed_function(func, target);
+            let transformed_func = transform_typed_function(func, target, &recurse);
             Expr::TypedFunction {
                 func: transformed_func,
-                filter: filter.map(|f| Box::new(transform_expr(*f, target))),
+                filter: filter.map(|f| Box::new(recurse(*f))),
                 over,
             }
         }
@@ -1495,20 +1514,24 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
         } if !supports_ilike_builtin(target) => Expr::Like {
             expr: Box::new(Expr::TypedFunction {
                 func: TypedFunction::Lower {
-                    expr: Box::new(transform_expr(*expr, target)),
+                    expr: Box::new(recurse(*expr)),
                 },
                 filter: None,
                 over: None,
             }),
             pattern: Box::new(Expr::TypedFunction {
                 func: TypedFunction::Lower {
-                    expr: Box::new(transform_expr(*pattern, target)),
+                    expr: Box::new(recurse(*pattern)),
                 },
                 filter: None,
                 over: None,
             }),
             negated,
-            escape,
+            escape: if scope == ExprScope::TypedOperand {
+                escape.map(|e| Box::new(recurse(*e)))
+            } else {
+                escape
+            },
         },
         // SIMILAR TO → LIKE for T-SQL (lossy: regex features dropped)
         Expr::SimilarTo {
@@ -1517,10 +1540,10 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
             negated,
             escape,
         } if is_tsql_family(target) => {
-            let transformed_pattern = transform_expr(*pattern, target);
+            let transformed_pattern = recurse(*pattern);
             let simplified = simplify_similar_to_pattern(&transformed_pattern);
             Expr::Like {
-                expr: Box::new(transform_expr(*expr, target)),
+                expr: Box::new(recurse(*expr)),
                 pattern: Box::new(simplified),
                 negated,
                 escape,
@@ -1528,11 +1551,11 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
         }
         // Map data types in CAST / TRY_CAST
         Expr::Cast { expr, data_type } => Expr::Cast {
-            expr: Box::new(transform_expr(*expr, target)),
+            expr: Box::new(recurse(*expr)),
             data_type: map_data_type(data_type, target),
         },
         Expr::TryCast { expr, data_type } => Expr::TryCast {
-            expr: Box::new(transform_expr(*expr, target)),
+            expr: Box::new(recurse(*expr)),
             data_type: map_data_type(data_type, target),
         },
         // Recurse into binary ops, with T-SQL specific transforms
@@ -1550,10 +1573,7 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
                     &mut args,
                 );
                 // Now transform each collected arg
-                let args = args
-                    .into_iter()
-                    .map(|a| transform_expr(a, target))
-                    .collect();
+                let args = args.into_iter().map(recurse).collect();
                 return Expr::Function {
                     name: "CONCAT".to_string(),
                     args,
@@ -1565,8 +1585,8 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
                 };
             }
 
-            let left_transformed = transform_expr(*left, target);
-            let right_transformed = transform_expr(*right, target);
+            let left_transformed = recurse(*left);
+            let right_transformed = recurse(*right);
 
             // Change 6: expr ± INTERVAL → DATEADD() for T-SQL
             if is_tsql_family(target)
@@ -1640,35 +1660,11 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
         }
         Expr::UnaryOp { op, expr } => Expr::UnaryOp {
             op,
-            expr: Box::new(transform_expr(*expr, target)),
+            expr: Box::new(recurse(*expr)),
         },
-        Expr::Nested(inner) => Expr::Nested(Box::new(transform_expr(*inner, target))),
-        // Transform quoting on column references
-        Expr::Column {
-            table,
-            name,
-            quote_style,
-            table_quote_style,
-        } => {
-            let new_qs = if quote_style.is_quoted() {
-                QuoteStyle::for_dialect(target)
-            } else {
-                QuoteStyle::None
-            };
-            let new_tqs = if table_quote_style.is_quoted() {
-                QuoteStyle::for_dialect(target)
-            } else {
-                QuoteStyle::None
-            };
-            Expr::Column {
-                table,
-                name,
-                quote_style: new_qs,
-                table_quote_style: new_tqs,
-            }
-        }
-        // Everything else stays the same
-        other => other,
+        Expr::Nested(inner) => Expr::Nested(Box::new(recurse(*inner))),
+        col @ Expr::Column { .. } => transform_column_quotes(col, target),
+        other => scope.map_remaining_children(other, &recurse),
     }
 }
 
@@ -1680,26 +1676,32 @@ fn transform_expr(expr: Expr, target: Dialect) -> Expr {
 ///
 /// For TimeToStr and StrToTime functions, this converts the format string
 /// from the source dialect's convention to the target dialect's convention.
-fn transform_typed_function(func: TypedFunction, target: Dialect) -> TypedFunction {
+fn transform_typed_function(
+    func: TypedFunction,
+    target: Dialect,
+    recurse: &dyn Fn(Expr) -> Expr,
+) -> TypedFunction {
     match func {
         TypedFunction::TimeToStr { expr, format } => {
-            let transformed_expr = Box::new(transform_expr(*expr, target));
-            let transformed_format = transform_format_expr(*format, target);
+            let transformed_expr = Box::new(recurse(*expr));
+            let transformed_format = transform_format_expr(*format, target, recurse);
             TypedFunction::TimeToStr {
                 expr: transformed_expr,
                 format: Box::new(transformed_format),
             }
         }
         TypedFunction::StrToTime { expr, format } => {
-            let transformed_expr = Box::new(transform_expr(*expr, target));
-            let transformed_format = transform_format_expr(*format, target);
+            let transformed_expr = Box::new(recurse(*expr));
+            let transformed_format = transform_format_expr(*format, target, recurse);
             TypedFunction::StrToTime {
                 expr: transformed_expr,
                 format: Box::new(transformed_format),
             }
         }
         // For all other typed functions, just transform child expressions
-        other => other.transform_children(&|e| transform_expr(e, target)),
+        other => other.transform_children_shallow(&|e| {
+            transform_expr_in_scope(e, target, ExprScope::TypedOperand)
+        }),
     }
 }
 
@@ -1707,7 +1709,7 @@ fn transform_typed_function(func: TypedFunction, target: Dialect) -> TypedFuncti
 ///
 /// If the expression is a string literal, convert the format specifiers.
 /// Otherwise, just recursively transform child expressions.
-fn transform_format_expr(expr: Expr, target: Dialect) -> Expr {
+fn transform_format_expr(expr: Expr, target: Dialect, recurse: &dyn Fn(Expr) -> Expr) -> Expr {
     // We need to know the source dialect to convert properly.
     // Since we don't have access to the source dialect here, we use heuristics
     // to detect the format style based on the format string content.
@@ -1727,7 +1729,7 @@ fn transform_format_expr(expr: Expr, target: Dialect) -> Expr {
                 expr
             }
         }
-        _ => transform_expr(expr, target),
+        _ => recurse(expr),
     }
 }
 
@@ -2065,9 +2067,8 @@ fn transform_limit(sel: &mut SelectStatement, target: Dialect) {
 // Quoted-identifier transform
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Convert any quoted identifiers in expressions to the target dialect's
-/// quoting convention.
-fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
+/// Rewrite a column's quote style without descending into other expressions.
+fn transform_column_quotes(expr: Expr, target: Dialect) -> Expr {
     match expr {
         Expr::Column {
             table,
@@ -2092,7 +2093,12 @@ fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
                 table_quote_style: new_tqs,
             }
         }
-        // Recurse into sub-expressions
+        other => other,
+    }
+}
+
+fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
+    match expr {
         Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
             left: Box::new(transform_quotes(*left, target)),
             op,
@@ -2123,7 +2129,7 @@ fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
             within_group,
         },
         Expr::TypedFunction { func, filter, over } => Expr::TypedFunction {
-            func: func.transform_children(&|e| transform_quotes(e, target)),
+            func: func.transform_children(&|e| transform_column_quotes(e, target)),
             filter: filter.map(|f| Box::new(transform_quotes(*f, target))),
             over,
         },
@@ -2132,7 +2138,7 @@ fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
             expr: Box::new(transform_quotes(*expr, target)),
             name,
         },
-        other => other,
+        other => transform_column_quotes(other, target),
     }
 }
 

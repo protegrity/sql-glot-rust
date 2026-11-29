@@ -167,6 +167,31 @@ fn test_transform_double_numbers() {
 }
 
 #[test]
+fn nested_typed_operands_transform_bottom_up() {
+    let expr = parse_expr("SELECT LOWER(UPPER(name))");
+    let Expr::TypedFunction { func, .. } = expr.clone() else {
+        panic!("expected a typed LOWER");
+    };
+    let replace_column = |e: Expr| if e.is_column() { Expr::Null } else { e };
+    assert_eq!(
+        func.clone().transform_children_shallow(&replace_column),
+        func
+    );
+    assert_ne!(func.clone().transform_children(&replace_column), func);
+
+    let visits = std::cell::RefCell::new(Vec::new());
+    let result = expr.transform(&|e| {
+        visits.borrow_mut().push(e.sql());
+        replace_column(e)
+    });
+    assert_eq!(
+        *visits.borrow(),
+        ["name", "UPPER(NULL)", "LOWER(UPPER(NULL))"]
+    );
+    assert_eq!(result.sql(), "LOWER(UPPER(NULL))");
+}
+
+#[test]
 fn test_transform_rename_columns() {
     let expr = parse_expr("SELECT a + b");
     let transformed = expr.transform(&|e| {
