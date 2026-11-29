@@ -1239,12 +1239,19 @@ impl TypedFunction {
         }
     }
 
-    /// Transform child expressions, returning a new `TypedFunction`.
+    /// Apply `func` bottom-up to each node in every operand subtree.
+    /// For callbacks that already recurse, use [`Self::transform_children_shallow`].
     #[must_use]
     pub fn transform_children<F>(self, func: &F) -> TypedFunction
     where
         F: Fn(Expr) -> Expr,
     {
+        self.transform_children_shallow(&|e| e.transform(func))
+    }
+
+    /// Apply `func` once per direct operand, without visiting its descendants.
+    #[must_use]
+    pub fn transform_children_shallow(self, func: &dyn Fn(Expr) -> Expr) -> TypedFunction {
         match self {
             // Date/Time
             TypedFunction::DateAdd {
@@ -1252,50 +1259,50 @@ impl TypedFunction {
                 interval,
                 unit,
             } => TypedFunction::DateAdd {
-                expr: Box::new(expr.transform(func)),
-                interval: Box::new(interval.transform(func)),
+                expr: Box::new(func(*expr)),
+                interval: Box::new(func(*interval)),
                 unit,
             },
             TypedFunction::DateDiff { start, end, unit } => TypedFunction::DateDiff {
-                start: Box::new(start.transform(func)),
-                end: Box::new(end.transform(func)),
+                start: Box::new(func(*start)),
+                end: Box::new(func(*end)),
                 unit,
             },
             TypedFunction::DateTrunc { unit, expr } => TypedFunction::DateTrunc {
                 unit,
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::DateSub {
                 expr,
                 interval,
                 unit,
             } => TypedFunction::DateSub {
-                expr: Box::new(expr.transform(func)),
-                interval: Box::new(interval.transform(func)),
+                expr: Box::new(func(*expr)),
+                interval: Box::new(func(*interval)),
                 unit,
             },
             TypedFunction::CurrentDate => TypedFunction::CurrentDate,
             TypedFunction::CurrentTime => TypedFunction::CurrentTime,
             TypedFunction::CurrentTimestamp => TypedFunction::CurrentTimestamp,
             TypedFunction::StrToTime { expr, format } => TypedFunction::StrToTime {
-                expr: Box::new(expr.transform(func)),
-                format: Box::new(format.transform(func)),
+                expr: Box::new(func(*expr)),
+                format: Box::new(func(*format)),
             },
             TypedFunction::TimeToStr { expr, format } => TypedFunction::TimeToStr {
-                expr: Box::new(expr.transform(func)),
-                format: Box::new(format.transform(func)),
+                expr: Box::new(func(*expr)),
+                format: Box::new(func(*format)),
             },
             TypedFunction::TsOrDsToDate { expr } => TypedFunction::TsOrDsToDate {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Year { expr } => TypedFunction::Year {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Month { expr } => TypedFunction::Month {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Day { expr } => TypedFunction::Day {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
 
             // String
@@ -1304,42 +1311,42 @@ impl TypedFunction {
                 trim_type,
                 trim_chars,
             } => TypedFunction::Trim {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 trim_type,
-                trim_chars: trim_chars.map(|c| Box::new(c.transform(func))),
+                trim_chars: trim_chars.map(|c| Box::new(func(*c))),
             },
             TypedFunction::Substring {
                 expr,
                 start,
                 length,
             } => TypedFunction::Substring {
-                expr: Box::new(expr.transform(func)),
-                start: Box::new(start.transform(func)),
-                length: length.map(|l| Box::new(l.transform(func))),
+                expr: Box::new(func(*expr)),
+                start: Box::new(func(*start)),
+                length: length.map(|l| Box::new(func(*l))),
             },
             TypedFunction::Upper { expr } => TypedFunction::Upper {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Lower { expr } => TypedFunction::Lower {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::RegexpLike {
                 expr,
                 pattern,
                 flags,
             } => TypedFunction::RegexpLike {
-                expr: Box::new(expr.transform(func)),
-                pattern: Box::new(pattern.transform(func)),
-                flags: flags.map(|f| Box::new(f.transform(func))),
+                expr: Box::new(func(*expr)),
+                pattern: Box::new(func(*pattern)),
+                flags: flags.map(|f| Box::new(func(*f))),
             },
             TypedFunction::RegexpExtract {
                 expr,
                 pattern,
                 group_index,
             } => TypedFunction::RegexpExtract {
-                expr: Box::new(expr.transform(func)),
-                pattern: Box::new(pattern.transform(func)),
-                group_index: group_index.map(|g| Box::new(g.transform(func))),
+                expr: Box::new(func(*expr)),
+                pattern: Box::new(func(*pattern)),
+                group_index: group_index.map(|g| Box::new(func(*g))),
             },
             TypedFunction::RegexpReplace {
                 expr,
@@ -1347,89 +1354,89 @@ impl TypedFunction {
                 replacement,
                 flags,
             } => TypedFunction::RegexpReplace {
-                expr: Box::new(expr.transform(func)),
-                pattern: Box::new(pattern.transform(func)),
-                replacement: Box::new(replacement.transform(func)),
-                flags: flags.map(|f| Box::new(f.transform(func))),
+                expr: Box::new(func(*expr)),
+                pattern: Box::new(func(*pattern)),
+                replacement: Box::new(func(*replacement)),
+                flags: flags.map(|f| Box::new(func(*f))),
             },
             TypedFunction::ConcatWs { separator, exprs } => TypedFunction::ConcatWs {
-                separator: Box::new(separator.transform(func)),
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
+                separator: Box::new(func(*separator)),
+                exprs: exprs.into_iter().map(func).collect(),
             },
             TypedFunction::Split { expr, delimiter } => TypedFunction::Split {
-                expr: Box::new(expr.transform(func)),
-                delimiter: Box::new(delimiter.transform(func)),
+                expr: Box::new(func(*expr)),
+                delimiter: Box::new(func(*delimiter)),
             },
             TypedFunction::Initcap { expr } => TypedFunction::Initcap {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Length { expr } => TypedFunction::Length {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Replace { expr, from, to } => TypedFunction::Replace {
-                expr: Box::new(expr.transform(func)),
-                from: Box::new(from.transform(func)),
-                to: Box::new(to.transform(func)),
+                expr: Box::new(func(*expr)),
+                from: Box::new(func(*from)),
+                to: Box::new(func(*to)),
             },
             TypedFunction::Reverse { expr } => TypedFunction::Reverse {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Left { expr, n } => TypedFunction::Left {
-                expr: Box::new(expr.transform(func)),
-                n: Box::new(n.transform(func)),
+                expr: Box::new(func(*expr)),
+                n: Box::new(func(*n)),
             },
             TypedFunction::Right { expr, n } => TypedFunction::Right {
-                expr: Box::new(expr.transform(func)),
-                n: Box::new(n.transform(func)),
+                expr: Box::new(func(*expr)),
+                n: Box::new(func(*n)),
             },
             TypedFunction::Lpad { expr, length, pad } => TypedFunction::Lpad {
-                expr: Box::new(expr.transform(func)),
-                length: Box::new(length.transform(func)),
-                pad: pad.map(|p| Box::new(p.transform(func))),
+                expr: Box::new(func(*expr)),
+                length: Box::new(func(*length)),
+                pad: pad.map(|p| Box::new(func(*p))),
             },
             TypedFunction::Rpad { expr, length, pad } => TypedFunction::Rpad {
-                expr: Box::new(expr.transform(func)),
-                length: Box::new(length.transform(func)),
-                pad: pad.map(|p| Box::new(p.transform(func))),
+                expr: Box::new(func(*expr)),
+                length: Box::new(func(*length)),
+                pad: pad.map(|p| Box::new(func(*p))),
             },
 
             // Aggregate
             TypedFunction::Count { expr, distinct } => TypedFunction::Count {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 distinct,
             },
             TypedFunction::Sum { expr, distinct } => TypedFunction::Sum {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 distinct,
             },
             TypedFunction::Avg { expr, distinct } => TypedFunction::Avg {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 distinct,
             },
             TypedFunction::Min { expr } => TypedFunction::Min {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Max { expr } => TypedFunction::Max {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::ArrayAgg { expr, distinct } => TypedFunction::ArrayAgg {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 distinct,
             },
             TypedFunction::ApproxDistinct { expr } => TypedFunction::ApproxDistinct {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Variance { expr } => TypedFunction::Variance {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::VariancePop { expr } => TypedFunction::VariancePop {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Stddev { expr } => TypedFunction::Stddev {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::StddevPop { expr } => TypedFunction::StddevPop {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::GroupConcat {
                 exprs,
@@ -1437,12 +1444,12 @@ impl TypedFunction {
                 order_by,
                 distinct,
             } => TypedFunction::GroupConcat {
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
-                separator: separator.map(|s| Box::new(s.transform(func))),
+                exprs: exprs.into_iter().map(func).collect(),
+                separator: separator.map(|s| Box::new(func(*s))),
                 order_by: order_by
                     .into_iter()
                     .map(|o| OrderByItem {
-                        expr: o.expr.transform(func),
+                        expr: func(o.expr),
                         ascending: o.ascending,
                         nulls_first: o.nulls_first,
                     })
@@ -1452,41 +1459,41 @@ impl TypedFunction {
 
             // Array
             TypedFunction::ArrayConcat { arrays } => TypedFunction::ArrayConcat {
-                arrays: arrays.into_iter().map(|a| a.transform(func)).collect(),
+                arrays: arrays.into_iter().map(func).collect(),
             },
             TypedFunction::ArrayContains { array, element } => TypedFunction::ArrayContains {
-                array: Box::new(array.transform(func)),
-                element: Box::new(element.transform(func)),
+                array: Box::new(func(*array)),
+                element: Box::new(func(*element)),
             },
             TypedFunction::ArraySize { expr } => TypedFunction::ArraySize {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Explode { expr } => TypedFunction::Explode {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::GenerateSeries { start, stop, step } => TypedFunction::GenerateSeries {
-                start: Box::new(start.transform(func)),
-                stop: Box::new(stop.transform(func)),
-                step: step.map(|s| Box::new(s.transform(func))),
+                start: Box::new(func(*start)),
+                stop: Box::new(func(*stop)),
+                step: step.map(|s| Box::new(func(*s))),
             },
             TypedFunction::Flatten { expr } => TypedFunction::Flatten {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
 
             // JSON
             TypedFunction::JSONExtract { expr, path } => TypedFunction::JSONExtract {
-                expr: Box::new(expr.transform(func)),
-                path: Box::new(path.transform(func)),
+                expr: Box::new(func(*expr)),
+                path: Box::new(func(*path)),
             },
             TypedFunction::JSONExtractScalar { expr, path } => TypedFunction::JSONExtractScalar {
-                expr: Box::new(expr.transform(func)),
-                path: Box::new(path.transform(func)),
+                expr: Box::new(func(*expr)),
+                path: Box::new(func(*path)),
             },
             TypedFunction::ParseJSON { expr } => TypedFunction::ParseJSON {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::JSONFormat { expr } => TypedFunction::JSONFormat {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
 
             // Window
@@ -1494,88 +1501,88 @@ impl TypedFunction {
             TypedFunction::Rank => TypedFunction::Rank,
             TypedFunction::DenseRank => TypedFunction::DenseRank,
             TypedFunction::NTile { n } => TypedFunction::NTile {
-                n: Box::new(n.transform(func)),
+                n: Box::new(func(*n)),
             },
             TypedFunction::Lead {
                 expr,
                 offset,
                 default,
             } => TypedFunction::Lead {
-                expr: Box::new(expr.transform(func)),
-                offset: offset.map(|o| Box::new(o.transform(func))),
-                default: default.map(|d| Box::new(d.transform(func))),
+                expr: Box::new(func(*expr)),
+                offset: offset.map(|o| Box::new(func(*o))),
+                default: default.map(|d| Box::new(func(*d))),
             },
             TypedFunction::Lag {
                 expr,
                 offset,
                 default,
             } => TypedFunction::Lag {
-                expr: Box::new(expr.transform(func)),
-                offset: offset.map(|o| Box::new(o.transform(func))),
-                default: default.map(|d| Box::new(d.transform(func))),
+                expr: Box::new(func(*expr)),
+                offset: offset.map(|o| Box::new(func(*o))),
+                default: default.map(|d| Box::new(func(*d))),
             },
             TypedFunction::FirstValue { expr } => TypedFunction::FirstValue {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::LastValue { expr } => TypedFunction::LastValue {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
 
             // Math
             TypedFunction::Abs { expr } => TypedFunction::Abs {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Ceil { expr } => TypedFunction::Ceil {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Floor { expr } => TypedFunction::Floor {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Round { expr, decimals } => TypedFunction::Round {
-                expr: Box::new(expr.transform(func)),
-                decimals: decimals.map(|d| Box::new(d.transform(func))),
+                expr: Box::new(func(*expr)),
+                decimals: decimals.map(|d| Box::new(func(*d))),
             },
             TypedFunction::Log { expr, base } => TypedFunction::Log {
-                expr: Box::new(expr.transform(func)),
-                base: base.map(|b| Box::new(b.transform(func))),
+                expr: Box::new(func(*expr)),
+                base: base.map(|b| Box::new(func(*b))),
             },
             TypedFunction::Ln { expr } => TypedFunction::Ln {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Pow { base, exponent } => TypedFunction::Pow {
-                base: Box::new(base.transform(func)),
-                exponent: Box::new(exponent.transform(func)),
+                base: Box::new(func(*base)),
+                exponent: Box::new(func(*exponent)),
             },
             TypedFunction::Sqrt { expr } => TypedFunction::Sqrt {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Greatest { exprs } => TypedFunction::Greatest {
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
+                exprs: exprs.into_iter().map(func).collect(),
             },
             TypedFunction::Least { exprs } => TypedFunction::Least {
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
+                exprs: exprs.into_iter().map(func).collect(),
             },
             TypedFunction::Mod { left, right } => TypedFunction::Mod {
-                left: Box::new(left.transform(func)),
-                right: Box::new(right.transform(func)),
+                left: Box::new(func(*left)),
+                right: Box::new(func(*right)),
             },
 
             // Conversion
             TypedFunction::Hex { expr } => TypedFunction::Hex {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Unhex { expr } => TypedFunction::Unhex {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Md5 { expr } => TypedFunction::Md5 {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Sha { expr } => TypedFunction::Sha {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             TypedFunction::Sha2 { expr, bit_length } => TypedFunction::Sha2 {
-                expr: Box::new(expr.transform(func)),
-                bit_length: Box::new(bit_length.transform(func)),
+                expr: Box::new(func(*expr)),
+                bit_length: Box::new(func(*bit_length)),
             },
         }
     }
@@ -2513,22 +2520,27 @@ impl Expr {
         results.into_iter().map(|p| unsafe { &*p }).collect()
     }
 
-    /// Transform this expression tree by applying a function to each node.
+    /// Transform this expression tree by applying a function bottom-up to each node.
     /// The function can return a new expression to replace the current one.
     #[must_use]
     pub fn transform<F>(self, func: &F) -> Expr
     where
         F: Fn(Expr) -> Expr,
     {
-        let transformed = match self {
+        func(self.transform_children_shallow(&|e| e.transform(func)))
+    }
+
+    /// Map the direct expression children covered by `transform`, without recursion.
+    pub(crate) fn transform_children_shallow(self, func: &dyn Fn(Expr) -> Expr) -> Expr {
+        match self {
             Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-                left: Box::new(left.transform(func)),
+                left: Box::new(func(*left)),
                 op,
-                right: Box::new(right.transform(func)),
+                right: Box::new(func(*right)),
             },
             Expr::UnaryOp { op, expr } => Expr::UnaryOp {
                 op,
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             Expr::Function {
                 name,
@@ -2540,16 +2552,16 @@ impl Expr {
                 within_group,
             } => Expr::Function {
                 name,
-                args: args.into_iter().map(|a| a.transform(func)).collect(),
+                args: args.into_iter().map(func).collect(),
                 distinct,
-                filter: filter.map(|f| Box::new(f.transform(func))),
+                filter: filter.map(|f| Box::new(func(*f))),
                 over,
                 order_by,
                 within_group,
             },
-            Expr::Nested(inner) => Expr::Nested(Box::new(inner.transform(func))),
+            Expr::Nested(inner) => Expr::Nested(Box::new(func(*inner))),
             Expr::Cast { expr, data_type } => Expr::Cast {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 data_type,
             },
             Expr::Between {
@@ -2558,9 +2570,9 @@ impl Expr {
                 high,
                 negated,
             } => Expr::Between {
-                expr: Box::new(expr.transform(func)),
-                low: Box::new(low.transform(func)),
-                high: Box::new(high.transform(func)),
+                expr: Box::new(func(*expr)),
+                low: Box::new(func(*low)),
+                high: Box::new(func(*high)),
                 negated,
             },
             Expr::Case {
@@ -2568,39 +2580,39 @@ impl Expr {
                 when_clauses,
                 else_clause,
             } => Expr::Case {
-                operand: operand.map(|o| Box::new(o.transform(func))),
+                operand: operand.map(|o| Box::new(func(*o))),
                 when_clauses: when_clauses
                     .into_iter()
-                    .map(|(c, r)| (c.transform(func), r.transform(func)))
+                    .map(|(c, r)| (func(c), func(r)))
                     .collect(),
-                else_clause: else_clause.map(|e| Box::new(e.transform(func))),
+                else_clause: else_clause.map(|e| Box::new(func(*e))),
             },
             Expr::IsBool {
                 expr,
                 value,
                 negated,
             } => Expr::IsBool {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 value,
                 negated,
             },
             Expr::AnyOp { expr, op, right } => Expr::AnyOp {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 op,
-                right: Box::new(right.transform(func)),
+                right: Box::new(func(*right)),
             },
             Expr::AllOp { expr, op, right } => Expr::AllOp {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 op,
-                right: Box::new(right.transform(func)),
+                right: Box::new(func(*right)),
             },
             Expr::TypedFunction {
                 func: tf,
                 filter,
                 over,
             } => Expr::TypedFunction {
-                func: tf.transform_children(func),
-                filter: filter.map(|f| Box::new(f.transform(func))),
+                func: tf.transform_children_shallow(func),
+                filter: filter.map(|f| Box::new(func(*f))),
                 over,
             },
             Expr::InList {
@@ -2608,8 +2620,8 @@ impl Expr {
                 list,
                 negated,
             } => Expr::InList {
-                expr: Box::new(expr.transform(func)),
-                list: list.into_iter().map(|e| e.transform(func)).collect(),
+                expr: Box::new(func(*expr)),
+                list: list.into_iter().map(func).collect(),
                 negated,
             },
             Expr::InSubquery {
@@ -2617,12 +2629,12 @@ impl Expr {
                 subquery,
                 negated,
             } => Expr::InSubquery {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 subquery, // Statement — not transformable via Expr func
                 negated,
             },
             Expr::IsNull { expr, negated } => Expr::IsNull {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 negated,
             },
             Expr::Like {
@@ -2631,10 +2643,10 @@ impl Expr {
                 negated,
                 escape,
             } => Expr::Like {
-                expr: Box::new(expr.transform(func)),
-                pattern: Box::new(pattern.transform(func)),
+                expr: Box::new(func(*expr)),
+                pattern: Box::new(func(*pattern)),
                 negated,
-                escape: escape.map(|e| Box::new(e.transform(func))),
+                escape: escape.map(|e| Box::new(func(*e))),
             },
             Expr::ILike {
                 expr,
@@ -2642,90 +2654,83 @@ impl Expr {
                 negated,
                 escape,
             } => Expr::ILike {
-                expr: Box::new(expr.transform(func)),
-                pattern: Box::new(pattern.transform(func)),
+                expr: Box::new(func(*expr)),
+                pattern: Box::new(func(*pattern)),
                 negated,
-                escape: escape.map(|e| Box::new(e.transform(func))),
+                escape: escape.map(|e| Box::new(func(*e))),
             },
             Expr::TryCast { expr, data_type } => Expr::TryCast {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 data_type,
             },
             Expr::Extract { field, expr } => Expr::Extract {
                 field,
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
             },
             Expr::Interval { value, unit } => Expr::Interval {
-                value: Box::new(value.transform(func)),
+                value: Box::new(func(*value)),
                 unit,
             },
-            Expr::ArrayLiteral(elems) => {
-                Expr::ArrayLiteral(elems.into_iter().map(|e| e.transform(func)).collect())
-            }
-            Expr::Tuple(elems) => {
-                Expr::Tuple(elems.into_iter().map(|e| e.transform(func)).collect())
-            }
-            Expr::Coalesce(elems) => {
-                Expr::Coalesce(elems.into_iter().map(|e| e.transform(func)).collect())
-            }
+            Expr::ArrayLiteral(elems) => Expr::ArrayLiteral(elems.into_iter().map(func).collect()),
+            Expr::Tuple(elems) => Expr::Tuple(elems.into_iter().map(func).collect()),
+            Expr::Coalesce(elems) => Expr::Coalesce(elems.into_iter().map(func).collect()),
             Expr::If {
                 condition,
                 true_val,
                 false_val,
             } => Expr::If {
-                condition: Box::new(condition.transform(func)),
-                true_val: Box::new(true_val.transform(func)),
-                false_val: false_val.map(|f| Box::new(f.transform(func))),
+                condition: Box::new(func(*condition)),
+                true_val: Box::new(func(*true_val)),
+                false_val: false_val.map(|f| Box::new(func(*f))),
             },
             Expr::NullIf { expr, r#else } => Expr::NullIf {
-                expr: Box::new(expr.transform(func)),
-                r#else: Box::new(r#else.transform(func)),
+                expr: Box::new(func(*expr)),
+                r#else: Box::new(func(*r#else)),
             },
             Expr::Collate { expr, collation } => Expr::Collate {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 collation,
             },
             Expr::AtTimeZone { expr, zone } => Expr::AtTimeZone {
-                expr: Box::new(expr.transform(func)),
-                zone: Box::new(zone.transform(func)),
+                expr: Box::new(func(*expr)),
+                zone: Box::new(func(*zone)),
             },
             Expr::Alias { expr, name } => Expr::Alias {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 name,
             },
             Expr::ArrayIndex { expr, index } => Expr::ArrayIndex {
-                expr: Box::new(expr.transform(func)),
-                index: Box::new(index.transform(func)),
+                expr: Box::new(func(*expr)),
+                index: Box::new(func(*index)),
             },
             Expr::JsonAccess {
                 expr,
                 path,
                 as_text,
             } => Expr::JsonAccess {
-                expr: Box::new(expr.transform(func)),
-                path: Box::new(path.transform(func)),
+                expr: Box::new(func(*expr)),
+                path: Box::new(func(*path)),
                 as_text,
             },
             Expr::Lambda { params, body } => Expr::Lambda {
                 params,
-                body: Box::new(body.transform(func)),
+                body: Box::new(func(*body)),
             },
             Expr::Cube { exprs } => Expr::Cube {
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
+                exprs: exprs.into_iter().map(func).collect(),
             },
             Expr::Rollup { exprs } => Expr::Rollup {
-                exprs: exprs.into_iter().map(|e| e.transform(func)).collect(),
+                exprs: exprs.into_iter().map(func).collect(),
             },
             Expr::GroupingSets { sets } => Expr::GroupingSets {
-                sets: sets.into_iter().map(|e| e.transform(func)).collect(),
+                sets: sets.into_iter().map(func).collect(),
             },
             Expr::Commented { expr, comments } => Expr::Commented {
-                expr: Box::new(expr.transform(func)),
+                expr: Box::new(func(*expr)),
                 comments,
             },
             other => other,
-        };
-        func(transformed)
+        }
     }
 
     /// Check whether this expression is a column reference.

@@ -66,6 +66,16 @@ fn test_identity_literals() {
 }
 
 #[test]
+fn nested_typed_operands_preserve_dialect_and_quote_rewrites() {
+    validate_with_dialect(
+        r#"SELECT REPLACE(CASE WHEN "Name" ILIKE 'x' THEN 'a' ELSE 'b' END, 'a', 'b') ORDER BY LOWER(CASE WHEN ok THEN "Sort Key" ELSE '' END)"#,
+        "SELECT REPLACE(CASE WHEN LOWER(`Name`) LIKE LOWER('x') THEN 'a' ELSE 'b' END, 'a', 'b') ORDER BY LOWER(CASE WHEN ok THEN `Sort Key` ELSE '' END)",
+        Dialect::Postgres,
+        Dialect::Mysql,
+    );
+}
+
+#[test]
 fn test_national_string_literal_oracle_roundtrip() {
     validate_with_dialect(
         "SELECT N'Hello' FROM DUAL",
