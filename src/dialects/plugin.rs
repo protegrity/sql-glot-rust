@@ -290,6 +290,7 @@ use crate::ast::TypedFunction;
 fn typed_function_canonical_name(func: &TypedFunction) -> &'static str {
     match func {
         TypedFunction::DateAdd { .. } => "DATE_ADD",
+        TypedFunction::TimestampAdd { .. } => "TIMESTAMPADD",
         TypedFunction::DateDiff { .. } => "DATE_DIFF",
         TypedFunction::TimestampDiff { .. } => "TIMESTAMPDIFF",
         TypedFunction::DateTrunc { .. } => "DATE_TRUNC",
@@ -409,10 +410,34 @@ fn typed_function_args(func: &TypedFunction) -> Vec<Expr> {
         TypedFunction::DateTrunc { unit, expr } => {
             vec![Expr::StringLiteral(format!("{unit:?}")), *expr.clone()]
         }
-        TypedFunction::DateAdd { expr, interval, .. }
-        | TypedFunction::DateSub { expr, interval, .. } => {
-            vec![*expr.clone(), *interval.clone()]
+        TypedFunction::DateAdd {
+            expr,
+            interval,
+            unit,
         }
+        | TypedFunction::DateSub {
+            expr,
+            interval,
+            unit,
+        } => {
+            let arg = match unit {
+                Some(field) => Expr::Interval {
+                    value: interval.clone(),
+                    unit: Some(field.clone()),
+                },
+                None => *interval.clone(),
+            };
+            vec![*expr.clone(), arg]
+        }
+        TypedFunction::TimestampAdd {
+            expr,
+            interval,
+            unit,
+        } => vec![
+            crate::builder::column(&format!("{unit:?}").to_uppercase(), None),
+            *interval.clone(),
+            *expr.clone(),
+        ],
         TypedFunction::DateDiff { start, end, .. } => vec![*start.clone(), *end.clone()],
         TypedFunction::TimestampDiff { start, end, unit } => vec![
             Expr::StringLiteral(format!("{unit:?}").to_uppercase()),

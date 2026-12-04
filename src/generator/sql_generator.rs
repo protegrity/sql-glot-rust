@@ -2937,78 +2937,167 @@ impl Generator {
         }
     }
 
-    /// The unit word of an interval clause, defaulting to `DAY`.
-    fn gen_interval_unit(&mut self, unit: Option<&DateTimeField>) {
-        match unit {
-            Some(field) => self.gen_datetime_field(field),
-            None => self.write_keyword("DAY"),
+    fn gen_pg_interval(&mut self, interval: &Expr, unit: &DateTimeField) {
+        let part = Self::datetime_field_name(unit);
+        match interval {
+            Expr::Interval { .. } => self.gen_expr(interval),
+            Expr::Number(value) | Expr::StringLiteral(value) if unit != &DateTimeField::Quarter => {
+                self.write_keyword("INTERVAL ");
+                self.gen_expr(&Expr::StringLiteral(format!("{value} {part}")));
+            }
+            _ => {
+                self.write("(");
+                if matches!(interval, Expr::BinaryOp { .. }) {
+                    self.write("(");
+                    self.gen_expr(interval);
+                    self.write(")");
+                } else {
+                    self.gen_expr(interval);
+                }
+                self.write(" * INTERVAL ");
+                let one_unit = if unit == &DateTimeField::Quarter {
+                    "3 MONTH".into()
+                } else {
+                    format!("1 {part}")
+                };
+                self.gen_expr(&Expr::StringLiteral(one_unit));
+                self.write(")");
+            }
         }
     }
 
-    /// `INTERVAL <value> <unit>` — the MySQL, BigQuery and ANSI clause spelling.
-    fn gen_interval_clause(&mut self, interval: &Expr, unit: Option<&DateTimeField>) {
-        self.write_keyword("INTERVAL ");
+    fn gen_sqlite_interval(&mut self, interval: &Expr, unit: &DateTimeField, subtract: bool) {
+        let (part, scale) = match unit {
+            DateTimeField::Week => ("DAY", 7),
+            DateTimeField::Quarter => ("MONTH", 3),
+            _ => (Self::datetime_field_name(unit), 1),
+        };
+        if !subtract
+            && scale == 1
+            && let Expr::Number(value) | Expr::StringLiteral(value) = interval
+        {
+            self.gen_expr(&Expr::StringLiteral(format!("{value} {part}")));
+            return;
+        }
+        if scale != 1 {
+            self.write("(");
+        }
+        // Negate the number, not its text: a signed column can already be negative.
+        self.write(if subtract { "-(" } else { "(" });
         self.gen_expr(interval);
-        self.write(" ");
-        self.gen_interval_unit(unit);
-    }
-
-    /// PostgreSQL-style interval arithmetic. A literal folds into one interval
-    /// literal (`INTERVAL '3 DAY'`); an expression multiplies a one-unit
-    /// interval, so the unit stays a keyword (`(n * INTERVAL '1 DAY')`).
-    fn gen_pg_interval(&mut self, interval: &Expr, unit: Option<&DateTimeField>) {
-        match interval {
-            Expr::Number(value) | Expr::StringLiteral(value) => {
-                self.write("INTERVAL '");
-                self.write(value);
-                self.write(" ");
-                self.gen_interval_unit(unit);
-                self.write("'");
-            }
-            _ => {
-                self.write("(");
-                self.gen_expr(interval);
-                self.write(" * INTERVAL '1 ");
-                self.gen_interval_unit(unit);
-                self.write("')");
-            }
+        self.write(")");
+        if scale != 1 {
+            self.write(&format!(" * {scale})"));
         }
+        self.write(" || ");
+        self.gen_expr(&Expr::StringLiteral(format!(" {part}")));
     }
 
-    /// SQLite spells date arithmetic as a modifier string: `DATE(x, '3 DAY')`,
-    /// and `DATE(x, '-3 DAY')` for subtraction. A non-literal interval is
-    /// concatenated so the modifier still reads as `<sign><n> <unit>`.
-    fn gen_sqlite_interval(
+    fn gen_date_arithmetic(
         &mut self,
+        expr: &Expr,
         interval: &Expr,
-        unit: Option<&DateTimeField>,
-        negated: bool,
+        unit: &DateTimeField,
+        subtract: bool,
+        timestamp_add: bool,
     ) {
-        let sign = if negated { "-" } else { "" };
-        match interval {
-            Expr::Number(value) | Expr::StringLiteral(value) => {
-                self.write("'");
-                self.write(sign);
-                self.write(value);
-                self.write(" ");
-                self.gen_interval_unit(unit);
-                self.write("'");
-            }
-            _ if negated => {
-                self.write("'-' || (");
-                self.gen_expr(interval);
-                self.write(") || ' ");
-                self.gen_interval_unit(unit);
-                self.write("'");
-            }
-            _ => {
-                self.write("(");
-                self.gen_expr(interval);
-                self.write(") || ' ");
-                self.gen_interval_unit(unit);
-                self.write("'");
-            }
+        use Dialect::*;
+        let target = self.dialect.unwrap_or(Ansi);
+        if matches!(
+            target,
+            Postgres | DuckDb | Redshift | Materialize | RisingWave
+        ) {
+            self.gen_expr(expr);
+            self.write(if subtract { " - " } else { " + " });
+            self.gen_pg_interval(interval, unit);
+            return;
         }
+        let whole_interval = matches!(interval, Expr::Interval { .. });
+        if whole_interval && target != Ansi {
+            self.unsupported.get_or_insert_with(|| format!(
+                "Date arithmetic with an interval without a single amount and unit has no exact translation for {target}"
+            ));
+        }
+        let subday = matches!(
+            unit,
+            DateTimeField::Hour
+                | DateTimeField::Minute
+                | DateTimeField::Second
+                | DateTimeField::Millisecond
+                | DateTimeField::Microsecond
+                | DateTimeField::Nanosecond
+        );
+        let timestamp = timestamp_add
+            || subday
+            || matches!(
+                expr,
+                Expr::Cast {
+                    data_type: DataType::Timestamp { .. } | DataType::DateTime,
+                    ..
+                } | Expr::TypedFunction {
+                    func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
+                    ..
+                }
+            );
+
+        if target == Sqlite {
+            self.write_keyword(if timestamp { "DATETIME(" } else { "DATE(" });
+            // SQLite consumes ISO text, not ANSI DATE/TIMESTAMP typed literals.
+            if let Expr::Cast {
+                expr: value,
+                data_type: DataType::Date | DataType::Timestamp { .. } | DataType::DateTime,
+            } = expr
+                && matches!(value.as_ref(), Expr::StringLiteral(_))
+            {
+                self.gen_expr(value);
+            } else {
+                self.gen_expr(expr);
+            }
+            self.write(", ");
+            self.gen_sqlite_interval(interval, unit, subtract);
+            self.write(")");
+            return;
+        }
+        let part = Self::datetime_field_name(unit);
+        let date = self.render_operand(expr);
+        let amount = self.render_operand(interval);
+        let op = if subtract { "SUB" } else { "ADD" };
+        let signed_amount = || {
+            if subtract {
+                format!("-({amount})")
+            } else {
+                amount.clone()
+            }
+        };
+        let sql = match target {
+            Tsql | Fabric | Snowflake => format!("DATEADD({part}, {}, {date})", signed_amount()),
+            Trino | Presto | Athena => format!("DATE_ADD('{part}', {}, {date})", signed_amount()),
+            Mysql | SingleStore | Doris | StarRocks | Ansi if timestamp_add => {
+                format!("TIMESTAMPADD({part}, {amount}, {date})")
+            }
+            // BigQuery TIMESTAMP_ADD/SUB only accept fixed durations up to DAY.
+            BigQuery
+                if timestamp
+                    && matches!(
+                        unit,
+                        DateTimeField::Week
+                            | DateTimeField::Month
+                            | DateTimeField::Quarter
+                            | DateTimeField::Year
+                    ) =>
+            {
+                format!("TIMESTAMP(DATETIME_{op}(DATETIME({date}), INTERVAL {amount} {part}))")
+            }
+            BigQuery if timestamp => format!("TIMESTAMP_{op}({date}, INTERVAL {amount} {part})"),
+            Hive | Spark | Databricks if unit == &DateTimeField::Day => {
+                format!("DATE_{op}({date}, {amount})")
+            }
+            _ if whole_interval => format!("DATE_{op}({date}, {amount})"),
+            _ => {
+                format!("DATE_{op}({date}, INTERVAL {amount} {part})")
+            }
+        };
+        self.write(&sql);
     }
 
     /// Generate SQL for a typed function expression.
@@ -3029,21 +3118,6 @@ impl Generator {
             dialect,
             Some(Dialect::Hive) | Some(Dialect::Spark) | Some(Dialect::Databricks)
         );
-        let is_sqlite = matches!(dialect, Some(Dialect::Sqlite));
-        let is_trino_family = matches!(
-            dialect,
-            Some(Dialect::Trino) | Some(Dialect::Presto) | Some(Dialect::Athena)
-        );
-        // Dialects with PostgreSQL's interval grammar: `date + INTERVAL …` and
-        // interval multiplication by a number.
-        let is_pg_interval_family = matches!(
-            dialect,
-            Some(Dialect::Postgres)
-                | Some(Dialect::DuckDb)
-                | Some(Dialect::Redshift)
-                | Some(Dialect::Materialize)
-                | Some(Dialect::RisingWave)
-        );
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
@@ -3051,48 +3125,23 @@ impl Generator {
                 expr,
                 interval,
                 unit,
-            } => {
-                if is_tsql || is_snowflake {
-                    self.write_keyword("DATEADD(");
-                    self.gen_interval_unit(unit.as_ref());
-                    self.write(", ");
-                    self.gen_expr(interval);
-                    self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
-                } else if is_bigquery || is_mysql {
-                    self.write_keyword("DATE_ADD(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_interval_clause(interval, unit.as_ref());
-                    self.write(")");
-                } else if is_sqlite {
-                    self.write_keyword("DATE(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_sqlite_interval(interval, unit.as_ref(), false);
-                    self.write(")");
-                } else if is_trino_family {
-                    self.write_keyword("DATE_ADD(");
-                    self.write("'");
-                    self.gen_interval_unit(unit.as_ref());
-                    self.write("', ");
-                    self.gen_expr(interval);
-                    self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
-                } else if is_pg_interval_family {
-                    self.gen_expr(expr);
-                    self.write(" + ");
-                    self.gen_pg_interval(interval, unit.as_ref());
-                } else {
-                    self.write_keyword("DATE_ADD(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_interval_clause(interval, unit.as_ref());
-                    self.write(")");
-                }
             }
+            | TypedFunction::DateSub {
+                expr,
+                interval,
+                unit,
+            } => self.gen_date_arithmetic(
+                expr,
+                interval,
+                unit.as_ref().unwrap_or(&DateTimeField::Day),
+                matches!(func, TypedFunction::DateSub { .. }),
+                false,
+            ),
+            TypedFunction::TimestampAdd {
+                expr,
+                interval,
+                unit,
+            } => self.gen_date_arithmetic(expr, interval, unit, false, true),
             TypedFunction::DateDiff { start, end, unit } => {
                 self.gen_date_diff(
                     start,
@@ -3124,52 +3173,6 @@ impl Generator {
                     self.write("'");
                     self.write(", ");
                     self.gen_expr(expr);
-                    self.write(")");
-                }
-            }
-            TypedFunction::DateSub {
-                expr,
-                interval,
-                unit,
-            } => {
-                if is_tsql || is_snowflake {
-                    self.write_keyword("DATEADD(");
-                    self.gen_interval_unit(unit.as_ref());
-                    self.write(", -(");
-                    self.gen_expr(interval);
-                    self.write("), ");
-                    self.gen_expr(expr);
-                    self.write(")");
-                } else if is_bigquery || is_mysql {
-                    self.write_keyword("DATE_SUB(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_interval_clause(interval, unit.as_ref());
-                    self.write(")");
-                } else if is_sqlite {
-                    self.write_keyword("DATE(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_sqlite_interval(interval, unit.as_ref(), true);
-                    self.write(")");
-                } else if is_trino_family {
-                    self.write_keyword("DATE_ADD(");
-                    self.write("'");
-                    self.gen_interval_unit(unit.as_ref());
-                    self.write("', -(");
-                    self.gen_expr(interval);
-                    self.write("), ");
-                    self.gen_expr(expr);
-                    self.write(")");
-                } else if is_pg_interval_family {
-                    self.gen_expr(expr);
-                    self.write(" - ");
-                    self.gen_pg_interval(interval, unit.as_ref());
-                } else {
-                    self.write_keyword("DATE_SUB(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_interval_clause(interval, unit.as_ref());
                     self.write(")");
                 }
             }

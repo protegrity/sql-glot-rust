@@ -660,6 +660,7 @@ function renaming.
 | Variant | Fields | SQL |
 | --- | --- | --- |
 | `DateAdd` | `{ expr, interval, unit? }` | `DATE_ADD(d, INTERVAL 1 DAY)` |
+| `TimestampAdd` | `{ expr, interval, unit }` | MySQL `TIMESTAMPADD(HOUR, 3, ts)` or BigQuery `TIMESTAMP_ADD(ts, INTERVAL 3 HOUR)`. Unlike date-only addition, SQLite uses `DATETIME` to retain the time of day. |
 | `DateDiff` | `{ start, end, unit? }` | Counts date-part boundaries, e.g. T-SQL `DATEDIFF(day, start, end)`. Two-argument `DATEDIFF(end, start)` counts calendar days. SQLite translations use its native millisecond precision (and `unixepoch`, SQLite 3.38+). Checked transpilation rejects microsecond differences for SQLite, Trino, Presto, and Athena. |
 | `TimestampDiff` | `{ start, end, unit }` | Counts whole elapsed units, e.g. MySQL `TIMESTAMPDIFF(DAY, start, end)` or BigQuery `TIMESTAMP_DIFF(end, start, DAY)`. |
 | `DateTrunc` | `{ unit, expr }` | `DATE_TRUNC('month', d)` |

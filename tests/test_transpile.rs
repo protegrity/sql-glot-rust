@@ -5624,13 +5624,13 @@ fn test_date_add_interval_argument_forms() {
     );
     validate_with_dialect(
         "SELECT TIMESTAMPADD(DAY, 3, d)",
-        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
         Dialect::Mysql,
         Dialect::Mysql,
     );
     validate_with_dialect(
         "SELECT TIMESTAMPADD(DAY, 3, d)",
-        "SELECT DATE(d, '3 DAY')",
+        "SELECT DATETIME(d, '3 DAY')",
         Dialect::Mysql,
         Dialect::Sqlite,
     );
@@ -5683,7 +5683,7 @@ fn test_date_add_interval_argument_forms() {
     );
     validate_with_dialect(
         "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
-        "SELECT DATE(d, '-3 DAY')",
+        "SELECT DATE(d, -(3) || ' DAY')",
         Dialect::Mysql,
         Dialect::Sqlite,
     );
@@ -5716,4 +5716,77 @@ fn test_date_add_interval_argument_forms() {
         Dialect::Tsql,
         Dialect::Tsql,
     );
+}
+
+#[test]
+fn date_arithmetic_preserves_timestamp_results() {
+    let sql = "SELECT TIMESTAMPADD(HOUR, 3, TIMESTAMP '2024-01-31 23:30:00')";
+    validate_with_dialect(
+        sql,
+        "SELECT TIMESTAMP_ADD(TIMESTAMP '2024-01-31 23:30:00', INTERVAL 3 HOUR)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        sql,
+        "SELECT DATETIME('2024-01-31 23:30:00', '3 HOUR')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMP_ADD(ts, INTERVAL n DAY)",
+        "SELECT TIMESTAMPADD(DAY, n, ts)",
+        Dialect::BigQuery,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(MONTH, 1, ts)",
+        "SELECT TIMESTAMP(DATETIME_ADD(DATETIME(ts), INTERVAL 1 MONTH))",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+}
+
+#[test]
+fn date_arithmetic_normalizes_quoted_units_once() {
+    for interval in ["INTERVAL '3 DAY'", "INTERVAL 3 DAY"] {
+        validate_with_dialect(
+            &format!("SELECT DATE_ADD(d, {interval})"),
+            "SELECT d + INTERVAL '3 DAY'",
+            Dialect::DuckDb,
+            Dialect::Postgres,
+        );
+        assert!(matches!(
+            transpile(
+                "SELECT DATE_ADD(d, INTERVAL '1 month 2 days')",
+                Dialect::DuckDb,
+                Dialect::Tsql
+            ),
+            Err(SqlglotError::UnsupportedDialectFeature(_))
+        ));
+    }
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL '-3 hours')",
+        "SELECT DATEADD(HOUR, -(-3), d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL '1 month 2 days')",
+        "SELECT d + INTERVAL '1 month 2 days'",
+        Dialect::DuckDb,
+        Dialect::Postgres,
+    );
+}
+
+#[test]
+fn date_arithmetic_negates_sqlite_amount_before_formatting() {
+    for amount in ["-3", "n"] {
+        validate_with_dialect(
+            &format!("SELECT DATE_SUB(d, INTERVAL {amount} DAY)"),
+            &format!("SELECT DATE(d, -({amount}) || ' DAY')"),
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        );
+    }
 }

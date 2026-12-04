@@ -735,6 +735,12 @@ pub enum TypedFunction {
         interval: Box<Expr>,
         unit: Option<DateTimeField>,
     },
+    /// Timestamp arithmetic, e.g. `TIMESTAMPADD(HOUR, 3, ts)`.
+    TimestampAdd {
+        expr: Box<Expr>,
+        interval: Box<Expr>,
+        unit: DateTimeField,
+    },
     /// Count date-part boundaries; no unit denotes calendar days.
     DateDiff {
         start: Box<Expr>,
@@ -1006,6 +1012,7 @@ impl TypedFunction {
         match self {
             // Date/Time
             TypedFunction::DateAdd { expr, interval, .. }
+            | TypedFunction::TimestampAdd { expr, interval, .. }
             | TypedFunction::DateSub { expr, interval, .. } => {
                 expr.walk(visitor);
                 interval.walk(visitor);
@@ -1266,6 +1273,15 @@ impl TypedFunction {
                 interval,
                 unit,
             } => TypedFunction::DateAdd {
+                expr: Box::new(func(*expr)),
+                interval: Box::new(func(*interval)),
+                unit,
+            },
+            TypedFunction::TimestampAdd {
+                expr,
+                interval,
+                unit,
+            } => TypedFunction::TimestampAdd {
                 expr: Box::new(func(*expr)),
                 interval: Box::new(func(*interval)),
                 unit,
