@@ -5597,3 +5597,123 @@ fn test_date_diff_native_signatures() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date arithmetic: DATE_ADD / DATEADD / TIMESTAMPADD argument handling
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The three spellings order their arguments differently, and a `INTERVAL n
+/// unit` argument carries the unit inside the value. Each case below must keep
+/// both the value and the unit; before this fix `TIMESTAMPADD(DAY, 3, d)` lost
+/// `d` entirely and `DATE_ADD(d, INTERVAL 3 DAY)` printed `INTERVAL` where the
+/// target wanted a number.
+#[test]
+fn test_date_add_interval_argument_forms() {
+    // TIMESTAMPADD(unit, interval, expr) — MySQL order.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT d + INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        Dialect::Mysql,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATE(d, '3 DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATE_ADD('DAY', 3, d)",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+
+    // DATE_ADD(expr, INTERVAL n unit) — the interval's unit becomes `unit`.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT d + INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    // A non-literal interval multiplies a one-unit interval.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL n DAY)",
+        "SELECT d + (n * INTERVAL '1 DAY')",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+
+    // Subtraction normalises the same way.
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATEADD(DAY, -(3), d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT d - INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE(d, '-3 DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+
+    // A non-literal interval keeps the modifier string well-formed.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL n DAY)",
+        "SELECT DATE(d, (n) || ' DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    // The three-argument `DATE_ADD(expr, n, unit)` carries its unit
+    // separately and normalises to the same output as the interval form.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, 3, DAY)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    // Each spelling survives its own dialect unchanged.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        Dialect::Ansi,
+        Dialect::Ansi,
+    );
+    validate_with_dialect(
+        "SELECT DATEADD(DAY, 3, d)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Tsql,
+        Dialect::Tsql,
+    );
+}

@@ -10283,31 +10283,35 @@ impl Parser {
                 let first = it.next()?;
                 let second = it.next()?;
                 let third = it.next();
-                // Handle DATEADD(unit, interval, expr) — TSQL/Snowflake arg order
-                if upper == "DATEADD" {
-                    if let Some(third_arg) = third {
-                        // 3-arg: DATEADD(unit, interval, expr)
-                        let unit = Self::expr_to_datetime_field(&first);
-                        TypedFunction::DateAdd {
-                            expr: Box::new(third_arg),
-                            interval: Box::new(second),
-                            unit,
+                // The three spellings do not agree on argument order:
+                // `DATE_ADD(expr, interval[, unit])`, `DATEADD(unit, interval,
+                // expr)` (T-SQL/Snowflake) and `TIMESTAMPADD(unit, interval,
+                // expr)` (MySQL). Parse each into the one node below.
+                let (expr, interval, unit) = if upper == "TIMESTAMPADD" {
+                    let third = third?;
+                    (third, second, Self::expr_to_datetime_field(&first))
+                } else if upper == "DATEADD" {
+                    match third {
+                        Some(third_arg) => {
+                            (third_arg, second, Self::expr_to_datetime_field(&first))
                         }
-                    } else {
-                        TypedFunction::DateAdd {
-                            expr: Box::new(first),
-                            interval: Box::new(second),
-                            unit: None,
-                        }
+                        None => (first, second, None),
                     }
                 } else {
-                    // DATE_ADD(expr, interval [, unit])
                     let unit = third.as_ref().and_then(Self::expr_to_datetime_field);
-                    TypedFunction::DateAdd {
-                        expr: Box::new(first),
-                        interval: Box::new(second),
-                        unit,
-                    }
+                    (first, second, unit)
+                };
+                // `INTERVAL n unit` is the interval *and* the unit. Move the
+                // unit out and keep the value, so no generator has to print an
+                // `INTERVAL` where a number belongs.
+                let (interval, unit) = match interval {
+                    Expr::Interval { value, unit: inner } => (*value, unit.or(inner)),
+                    other => (other, unit),
+                };
+                TypedFunction::DateAdd {
+                    expr: Box::new(expr),
+                    interval: Box::new(interval),
+                    unit,
                 }
             }
             "DATE_DIFF" | "DATEDIFF" | "TIMESTAMPDIFF" | "TIMESTAMP_DIFF" => {
@@ -10404,9 +10408,15 @@ impl Parser {
                 let second = it.next()?;
                 let third = it.next();
                 let unit = third.as_ref().and_then(Self::expr_to_datetime_field);
+                // `DATE_SUB(expr, INTERVAL n unit)` carries the unit in the
+                // interval; `DATE_SUB(expr, n, unit)` carries it separately.
+                let (interval, unit) = match second {
+                    Expr::Interval { value, unit: inner } => (*value, unit.or(inner)),
+                    other => (other, unit),
+                };
                 TypedFunction::DateSub {
                     expr: Box::new(first),
-                    interval: Box::new(second),
+                    interval: Box::new(interval),
                     unit,
                 }
             }

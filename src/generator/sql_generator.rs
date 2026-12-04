@@ -2937,6 +2937,80 @@ impl Generator {
         }
     }
 
+    /// The unit word of an interval clause, defaulting to `DAY`.
+    fn gen_interval_unit(&mut self, unit: Option<&DateTimeField>) {
+        match unit {
+            Some(field) => self.gen_datetime_field(field),
+            None => self.write_keyword("DAY"),
+        }
+    }
+
+    /// `INTERVAL <value> <unit>` — the MySQL, BigQuery and ANSI clause spelling.
+    fn gen_interval_clause(&mut self, interval: &Expr, unit: Option<&DateTimeField>) {
+        self.write_keyword("INTERVAL ");
+        self.gen_expr(interval);
+        self.write(" ");
+        self.gen_interval_unit(unit);
+    }
+
+    /// PostgreSQL-style interval arithmetic. A literal folds into one interval
+    /// literal (`INTERVAL '3 DAY'`); an expression multiplies a one-unit
+    /// interval, so the unit stays a keyword (`(n * INTERVAL '1 DAY')`).
+    fn gen_pg_interval(&mut self, interval: &Expr, unit: Option<&DateTimeField>) {
+        match interval {
+            Expr::Number(value) | Expr::StringLiteral(value) => {
+                self.write("INTERVAL '");
+                self.write(value);
+                self.write(" ");
+                self.gen_interval_unit(unit);
+                self.write("'");
+            }
+            _ => {
+                self.write("(");
+                self.gen_expr(interval);
+                self.write(" * INTERVAL '1 ");
+                self.gen_interval_unit(unit);
+                self.write("')");
+            }
+        }
+    }
+
+    /// SQLite spells date arithmetic as a modifier string: `DATE(x, '3 DAY')`,
+    /// and `DATE(x, '-3 DAY')` for subtraction. A non-literal interval is
+    /// concatenated so the modifier still reads as `<sign><n> <unit>`.
+    fn gen_sqlite_interval(
+        &mut self,
+        interval: &Expr,
+        unit: Option<&DateTimeField>,
+        negated: bool,
+    ) {
+        let sign = if negated { "-" } else { "" };
+        match interval {
+            Expr::Number(value) | Expr::StringLiteral(value) => {
+                self.write("'");
+                self.write(sign);
+                self.write(value);
+                self.write(" ");
+                self.gen_interval_unit(unit);
+                self.write("'");
+            }
+            _ if negated => {
+                self.write("'-' || (");
+                self.gen_expr(interval);
+                self.write(") || ' ");
+                self.gen_interval_unit(unit);
+                self.write("'");
+            }
+            _ => {
+                self.write("(");
+                self.gen_expr(interval);
+                self.write(") || ' ");
+                self.gen_interval_unit(unit);
+                self.write("'");
+            }
+        }
+    }
+
     /// Generate SQL for a typed function expression.
     fn gen_typed_function(&mut self, func: &TypedFunction) {
         let dialect = self.dialect;
@@ -2955,6 +3029,21 @@ impl Generator {
             dialect,
             Some(Dialect::Hive) | Some(Dialect::Spark) | Some(Dialect::Databricks)
         );
+        let is_sqlite = matches!(dialect, Some(Dialect::Sqlite));
+        let is_trino_family = matches!(
+            dialect,
+            Some(Dialect::Trino) | Some(Dialect::Presto) | Some(Dialect::Athena)
+        );
+        // Dialects with PostgreSQL's interval grammar: `date + INTERVAL …` and
+        // interval multiplication by a number.
+        let is_pg_interval_family = matches!(
+            dialect,
+            Some(Dialect::Postgres)
+                | Some(Dialect::DuckDb)
+                | Some(Dialect::Redshift)
+                | Some(Dialect::Materialize)
+                | Some(Dialect::RisingWave)
+        );
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
@@ -2965,38 +3054,42 @@ impl Generator {
             } => {
                 if is_tsql || is_snowflake {
                     self.write_keyword("DATEADD(");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_interval_unit(unit.as_ref());
                     self.write(", ");
                     self.gen_expr(interval);
                     self.write(", ");
                     self.gen_expr(expr);
                     self.write(")");
-                } else if is_bigquery {
+                } else if is_bigquery || is_mysql {
                     self.write_keyword("DATE_ADD(");
                     self.gen_expr(expr);
                     self.write(", ");
-                    self.write_keyword("INTERVAL ");
-                    self.gen_expr(interval);
-                    self.write(" ");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_interval_clause(interval, unit.as_ref());
                     self.write(")");
+                } else if is_sqlite {
+                    self.write_keyword("DATE(");
+                    self.gen_expr(expr);
+                    self.write(", ");
+                    self.gen_sqlite_interval(interval, unit.as_ref(), false);
+                    self.write(")");
+                } else if is_trino_family {
+                    self.write_keyword("DATE_ADD(");
+                    self.write("'");
+                    self.gen_interval_unit(unit.as_ref());
+                    self.write("', ");
+                    self.gen_expr(interval);
+                    self.write(", ");
+                    self.gen_expr(expr);
+                    self.write(")");
+                } else if is_pg_interval_family {
+                    self.gen_expr(expr);
+                    self.write(" + ");
+                    self.gen_pg_interval(interval, unit.as_ref());
                 } else {
                     self.write_keyword("DATE_ADD(");
                     self.gen_expr(expr);
                     self.write(", ");
-                    self.gen_expr(interval);
-                    if let Some(u) = unit {
-                        self.write(", ");
-                        self.gen_datetime_field(u);
-                    }
+                    self.gen_interval_clause(interval, unit.as_ref());
                     self.write(")");
                 }
             }
@@ -3041,38 +3134,42 @@ impl Generator {
             } => {
                 if is_tsql || is_snowflake {
                     self.write_keyword("DATEADD(");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_interval_unit(unit.as_ref());
                     self.write(", -(");
                     self.gen_expr(interval);
                     self.write("), ");
                     self.gen_expr(expr);
                     self.write(")");
-                } else if is_bigquery {
+                } else if is_bigquery || is_mysql {
                     self.write_keyword("DATE_SUB(");
                     self.gen_expr(expr);
                     self.write(", ");
-                    self.write_keyword("INTERVAL ");
-                    self.gen_expr(interval);
-                    self.write(" ");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_interval_clause(interval, unit.as_ref());
                     self.write(")");
+                } else if is_sqlite {
+                    self.write_keyword("DATE(");
+                    self.gen_expr(expr);
+                    self.write(", ");
+                    self.gen_sqlite_interval(interval, unit.as_ref(), true);
+                    self.write(")");
+                } else if is_trino_family {
+                    self.write_keyword("DATE_ADD(");
+                    self.write("'");
+                    self.gen_interval_unit(unit.as_ref());
+                    self.write("', -(");
+                    self.gen_expr(interval);
+                    self.write("), ");
+                    self.gen_expr(expr);
+                    self.write(")");
+                } else if is_pg_interval_family {
+                    self.gen_expr(expr);
+                    self.write(" - ");
+                    self.gen_pg_interval(interval, unit.as_ref());
                 } else {
                     self.write_keyword("DATE_SUB(");
                     self.gen_expr(expr);
                     self.write(", ");
-                    self.gen_expr(interval);
-                    if let Some(u) = unit {
-                        self.write(", ");
-                        self.gen_datetime_field(u);
-                    }
+                    self.gen_interval_clause(interval, unit.as_ref());
                     self.write(")");
                 }
             }
