@@ -34,6 +34,14 @@ jobs:
   operator-semantics:
     runs-on: ubuntu-latest
     services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval=5s --health-timeout=5s --health-retries=30
       mysql:
         image: mysql:8.4
         env:
@@ -55,3 +63,8 @@ jobs:
         run: >-
           python3 scripts/operator_precedence.py --binary target/debug/sqlglot
           --mysql-command mysql --protocol=tcp --host=127.0.0.1 --user=root
+      - name: Validate date differences on SQLite, PostgreSQL and MySQL
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+        run: python3 scripts/date_diff.py --postgres --mysql

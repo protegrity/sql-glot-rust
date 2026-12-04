@@ -133,6 +133,29 @@ pub use planner::{Plan, Projection, Step, StepId, plan};
 /// Returns [`SqlglotError::UnsupportedDialectFeature`] when generation would
 /// otherwise emit syntax without a proven equivalent in `target`.
 pub fn validate_dialect_support(stmt: &Statement, target: Dialect) -> errors::Result<()> {
+    generate_checked(stmt, target, false).map(drop)
+}
+
+/// Generate compact or pretty SQL, rejecting constructs that cannot be
+/// represented in the target dialect rather than returning best-effort SQL.
+///
+/// # Errors
+/// Returns [`SqlglotError::UnsupportedDialectFeature`] for unsupported constructs.
+pub fn generate_checked(stmt: &Statement, target: Dialect, pretty: bool) -> errors::Result<String> {
+    validate_statement_support(stmt, target)?;
+    let mut generator = generator::Generator::with_dialect(target);
+    let sql = if pretty {
+        generator.generate_pretty(stmt)
+    } else {
+        generator.generate(stmt)
+    };
+    match generator.unsupported {
+        Some(message) => Err(SqlglotError::UnsupportedDialectFeature(message)),
+        None => Ok(sql),
+    }
+}
+
+fn validate_statement_support(stmt: &Statement, target: Dialect) -> errors::Result<()> {
     use crate::ast::{Expr, SelectItem, TableSource, TableTemporalClause};
     use crate::dialects::Dialect::{Fabric, Tsql};
 
@@ -468,8 +491,7 @@ pub fn transpile(
 ) -> errors::Result<String> {
     let ast = parse(sql, read_dialect)?;
     let transformed = dialects::transform(&ast, read_dialect, write_dialect);
-    validate_dialect_support(&transformed, write_dialect)?;
-    Ok(generate(&transformed, write_dialect))
+    generate_checked(&transformed, write_dialect, false)
 }
 
 /// Transpile a SQL string, returning multiple statements if the input
@@ -487,8 +509,7 @@ pub fn transpile_statements(
     let mut results = Vec::with_capacity(stmts.len());
     for stmt in &stmts {
         let transformed = dialects::transform(stmt, read_dialect, write_dialect);
-        validate_dialect_support(&transformed, write_dialect)?;
-        results.push(generate(&transformed, write_dialect));
+        results.push(generate_checked(&transformed, write_dialect, false)?);
     }
     Ok(results)
 }
@@ -505,6 +526,5 @@ pub fn transpile_with_comments(
 ) -> errors::Result<String> {
     let ast = parse_with_comments(sql, read_dialect)?;
     let transformed = dialects::transform(&ast, read_dialect, write_dialect);
-    validate_dialect_support(&transformed, write_dialect)?;
-    Ok(generate(&transformed, write_dialect))
+    generate_checked(&transformed, write_dialect, false)
 }

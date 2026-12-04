@@ -14,6 +14,7 @@ pub struct Generator {
     indent: usize,
     /// Target dialect for dialect-specific generation (typed functions).
     dialect: Option<Dialect>,
+    pub(crate) unsupported: Option<String>,
 }
 
 impl Generator {
@@ -24,6 +25,7 @@ impl Generator {
             pretty: false,
             indent: 0,
             dialect: None,
+            unsupported: None,
         }
     }
 
@@ -39,6 +41,7 @@ impl Generator {
             pretty: true,
             indent: 0,
             dialect: None,
+            unsupported: None,
         }
     }
 
@@ -50,12 +53,14 @@ impl Generator {
             pretty: false,
             indent: 0,
             dialect: Some(dialect),
+            unsupported: None,
         }
     }
 
     /// Generate SQL from a statement.
     #[must_use]
     pub fn generate(&mut self, statement: &Statement) -> String {
+        self.unsupported = None;
         self.output.clear();
         self.gen_statement(statement);
         self.output.clone()
@@ -64,6 +69,7 @@ impl Generator {
     /// Generate formatted SQL (newlines and indentation) from a statement.
     #[must_use]
     pub fn generate_pretty(&mut self, statement: &Statement) -> String {
+        self.unsupported = None;
         self.pretty = true;
         self.output.clear();
         self.gen_statement(statement);
@@ -2876,8 +2882,8 @@ impl Generator {
         }
     }
 
-    fn gen_datetime_field(&mut self, field: &DateTimeField) {
-        let name = match field {
+    fn datetime_field_name(field: &DateTimeField) -> &'static str {
+        match field {
             DateTimeField::Year => "YEAR",
             DateTimeField::Quarter => "QUARTER",
             DateTimeField::Month => "MONTH",
@@ -2902,8 +2908,33 @@ impl Generator {
             DateTimeField::HourToMinute => "HOUR TO MINUTE",
             DateTimeField::HourToSecond => "HOUR TO SECOND",
             DateTimeField::MinuteToSecond => "MINUTE TO SECOND",
-        };
-        self.write(name);
+        }
+    }
+
+    fn gen_datetime_field(&mut self, field: &DateTimeField) {
+        self.write(Self::datetime_field_name(field));
+    }
+
+    fn render_operand(&mut self, expr: &Expr) -> String {
+        let offset = self.output.len();
+        self.gen_expr(expr);
+        self.output.split_off(offset)
+    }
+
+    fn gen_date_diff(&mut self, start: &Expr, end: &Expr, unit: &DateTimeField, elapsed: bool) {
+        let start = self.render_operand(start);
+        let end = self.render_operand(end);
+        let part = Self::datetime_field_name(unit);
+        let target = self.dialect.unwrap_or(Dialect::Ansi);
+        if let Some(sql) = super::date_diff::render(target, part, &start, &end, elapsed) {
+            self.write(&sql);
+        } else {
+            let function = if elapsed { "TIMESTAMPDIFF" } else { "DATEDIFF" };
+            self.unsupported.get_or_insert_with(|| {
+                format!("{function} with unit {part} has no exact translation for {target}")
+            });
+            self.write(&format!("{function}({part}, {start}, {end})"));
+        }
     }
 
     /// Generate SQL for a typed function expression.
@@ -2970,41 +3001,15 @@ impl Generator {
                 }
             }
             TypedFunction::DateDiff { start, end, unit } => {
-                if is_tsql || is_snowflake {
-                    self.write_keyword("DATEDIFF(");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
-                    self.write(", ");
-                    self.gen_expr(start);
-                    self.write(", ");
-                    self.gen_expr(end);
-                    self.write(")");
-                } else if is_bigquery {
-                    self.write_keyword("DATE_DIFF(");
-                    self.gen_expr(end);
-                    self.write(", ");
-                    self.gen_expr(start);
-                    self.write(", ");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
-                    self.write(")");
-                } else {
-                    self.write_keyword("DATEDIFF(");
-                    self.gen_expr(start);
-                    self.write(", ");
-                    self.gen_expr(end);
-                    if let Some(u) = unit {
-                        self.write(", ");
-                        self.gen_datetime_field(u);
-                    }
-                    self.write(")");
-                }
+                self.gen_date_diff(
+                    start,
+                    end,
+                    unit.as_ref().unwrap_or(&DateTimeField::Day),
+                    false,
+                );
+            }
+            TypedFunction::TimestampDiff { start, end, unit } => {
+                self.gen_date_diff(start, end, unit, true);
             }
             TypedFunction::DateTrunc { unit, expr } => {
                 if is_tsql {

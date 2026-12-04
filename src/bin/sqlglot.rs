@@ -4,7 +4,7 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 use sqlglot_rust::parser::parse_statements;
-use sqlglot_rust::{Dialect, generate, generate_pretty, optimizer, validate_dialect_support};
+use sqlglot_rust::{Dialect, generate_checked, generate_pretty, optimizer};
 
 /// A SQL parser, optimizer, and transpiler CLI.
 ///
@@ -174,13 +174,7 @@ fn run_transpile(
         } else {
             stmt
         };
-        validate_dialect_support(&stmt, write_dialect)?;
-        let generated = if pretty {
-            generate_pretty(&stmt, write_dialect)
-        } else {
-            generate(&stmt, write_dialect)
-        };
-        results.push(generated);
+        results.push(generate_checked(&stmt, write_dialect, pretty)?);
     }
 
     write_output(output, &results.join(";\n"))?;

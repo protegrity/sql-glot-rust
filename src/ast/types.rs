@@ -735,11 +735,17 @@ pub enum TypedFunction {
         interval: Box<Expr>,
         unit: Option<DateTimeField>,
     },
-    /// `DATE_DIFF(start, end)` — difference between two dates
+    /// Count date-part boundaries; no unit denotes calendar days.
     DateDiff {
         start: Box<Expr>,
         end: Box<Expr>,
         unit: Option<DateTimeField>,
+    },
+    /// Count complete elapsed units, as in MySQL's `TIMESTAMPDIFF`.
+    TimestampDiff {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        unit: DateTimeField,
     },
     /// `DATE_TRUNC(unit, expr)` — truncate to the given precision
     DateTrunc {
@@ -1004,7 +1010,8 @@ impl TypedFunction {
                 expr.walk(visitor);
                 interval.walk(visitor);
             }
-            TypedFunction::DateDiff { start, end, .. } => {
+            TypedFunction::DateDiff { start, end, .. }
+            | TypedFunction::TimestampDiff { start, end, .. } => {
                 start.walk(visitor);
                 end.walk(visitor);
             }
@@ -1264,6 +1271,11 @@ impl TypedFunction {
                 unit,
             },
             TypedFunction::DateDiff { start, end, unit } => TypedFunction::DateDiff {
+                start: Box::new(func(*start)),
+                end: Box::new(func(*end)),
+                unit,
+            },
+            TypedFunction::TimestampDiff { start, end, unit } => TypedFunction::TimestampDiff {
                 start: Box::new(func(*start)),
                 end: Box::new(func(*end)),
                 unit,

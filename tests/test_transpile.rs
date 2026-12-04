@@ -5417,3 +5417,183 @@ fn psq4850_tsql_top_percent_and_try_cast_preserved() {
         Dialect::Tsql,
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date difference: argument order and per-dialect generation
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DATEDIFF` is written with the unit first on T-SQL/Snowflake and DuckDB/
+/// Trino (`DATE_DIFF`), with the unit last on BigQuery, and as `(end, start)`
+/// with no unit on MySQL. The old generator put the unit in the third argument
+/// everywhere except T-SQL/BigQuery, producing `DATEDIFF(a, b, DAY)` on every
+/// other target — invalid SQL on all of them.
+#[test]
+fn test_date_diff_argument_order_and_generation() {
+    // T-SQL: unit first.
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT DATEDIFF(DAY, a, b)",
+        Dialect::Tsql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT DATEDIFF(b, a)",
+        Dialect::Tsql,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT ((UNIXEPOCH(STRFTIME('%Y-%m-%d', b)) - UNIXEPOCH(STRFTIME('%Y-%m-%d', a))) / 86400)",
+        Dialect::Tsql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT (CAST(b AS DATE) - CAST(a AS DATE))",
+        Dialect::Tsql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT DATE_DIFF('DAY', a, b)",
+        Dialect::Tsql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT DATE_DIFF('DAY', DATE_TRUNC('DAY', a), DATE_TRUNC('DAY', b))",
+        Dialect::Tsql,
+        Dialect::Trino,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, a, b)",
+        "SELECT DATE_DIFF(CAST(b AS DATE), CAST(a AS DATE), DAY)",
+        Dialect::Tsql,
+        Dialect::BigQuery,
+    );
+
+    // Units below a day take the target's time-difference function.
+    validate_with_dialect(
+        "SELECT DATEDIFF(HOUR, a, b)",
+        "SELECT (TIMESTAMPDIFF(HOUR, '1000-01-01', b) - TIMESTAMPDIFF(HOUR, '1000-01-01', a))",
+        Dialect::Tsql,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(HOUR, a, b)",
+        "SELECT DATE_DIFF('HOUR', DATE_TRUNC('HOUR', a), DATE_TRUNC('HOUR', b))",
+        Dialect::Tsql,
+        Dialect::Trino,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(HOUR, a, b)",
+        "SELECT (TIMESTAMP_DIFF(b, '0001-01-01 00:00:00', HOUR) - TIMESTAMP_DIFF(a, '0001-01-01 00:00:00', HOUR))",
+        Dialect::Tsql,
+        Dialect::BigQuery,
+    );
+
+    // BigQuery: unit last.
+    validate_with_dialect(
+        "SELECT DATE_DIFF(b, a, DAY)",
+        "SELECT DATEDIFF(DAY, a, b)",
+        Dialect::BigQuery,
+        Dialect::Tsql,
+    );
+
+    // MySQL: two arguments are end-first; three take the unit first.
+    validate_with_dialect(
+        "SELECT DATEDIFF(a, b)",
+        "SELECT DATEDIFF(a, b)",
+        Dialect::Mysql,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(a, b)",
+        "SELECT DATEDIFF(DAY, b, a)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPDIFF(HOUR, a, b)",
+        "SELECT DATE_DIFF('HOUR', a, b)",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+
+    // DuckDB/Trino spell the unit first, quoted; both round-trip.
+    validate_with_dialect(
+        "SELECT DATE_DIFF('DAY', a, b)",
+        "SELECT DATEDIFF(DAY, a, b)",
+        Dialect::DuckDb,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_DIFF('DAY', a, b)",
+        "SELECT DATEDIFF(b, a)",
+        Dialect::DuckDb,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_DIFF('DAY', a, b)",
+        "SELECT DATE_DIFF('DAY', a, b)",
+        Dialect::Trino,
+        Dialect::Trino,
+    );
+}
+
+#[test]
+fn test_date_diff_native_signatures() {
+    use Dialect::*;
+    for (dialect, sql, expected) in [
+        (Tsql, "DATEDIFF(dd, a, b)", "DATEDIFF(DAY, a, b)"),
+        (Tsql, "DATEDIFF(mcs, a, b)", "DATEDIFF(MICROSECOND, a, b)"),
+        (
+            Redshift,
+            "DATEDIFF(QUARTER, a, b)",
+            "DATEDIFF(QUARTER, a, b)",
+        ),
+        (Hive, "DATEDIFF(b, a)", "DATEDIFF(b, a)"),
+        (Spark, "DATEDIFF(b, a)", "DATEDIFF(b, a)"),
+        (
+            Mysql,
+            "TIMESTAMPDIFF(DAY, a, b)",
+            "TIMESTAMPDIFF(DAY, a, b)",
+        ),
+        (
+            BigQuery,
+            "TIMESTAMP_DIFF(b, a, DAY)",
+            "TIMESTAMP_DIFF(b, a, DAY)",
+        ),
+        (DuckDb, "DATE_DIFF(part, a, b)", "DATE_DIFF(part, a, b)"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT {sql}"),
+            &format!("SELECT {expected}"),
+            dialect,
+            dialect,
+        );
+    }
+    validate_with_dialect(
+        "SELECT TIMESTAMP_DIFF(b, a, HOUR)",
+        "SELECT TIMESTAMPDIFF(HOUR, a, b)",
+        BigQuery,
+        Mysql,
+    );
+    let bq = transpile("SELECT DATEDIFF(HOUR, a, b)", Tsql, BigQuery).unwrap();
+    validate_with_dialect(
+        &bq,
+        "SELECT ((DATEDIFF_BIG(MICROSECOND, '0001-01-01 00:00:00', b) / 3600000000) - (DATEDIFF_BIG(MICROSECOND, '0001-01-01 00:00:00', a) / 3600000000))",
+        BigQuery,
+        Tsql,
+    );
+    for dialect in [Trino, Presto, Athena, Sqlite] {
+        assert!(
+            matches!(
+                transpile("SELECT DATEDIFF(MICROSECOND, a, b)", Tsql, dialect),
+                Err(SqlglotError::UnsupportedDialectFeature(_))
+            ),
+            "{dialect}"
+        );
+    }
+}
