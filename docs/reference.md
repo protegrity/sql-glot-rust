@@ -100,6 +100,7 @@ All re-exported from the crate root (`use sqlglot_rust::*`).
 | `parse` | `(sql: &str, dialect: Dialect) -> Result<Statement>` | `Statement` | Parse a single SQL statement into an AST |
 | `parse_statements` | `(sql: &str, dialect: Dialect) -> Result<Vec<Statement>>` | `Vec<Statement>` | Parse multiple semicolon-separated statements |
 | `generate` | `(stmt: &Statement, dialect: Dialect) -> String` | `String` | Generate compact single-line SQL |
+| `generate_checked` | `(stmt: &Statement, dialect: Dialect, pretty: bool) -> Result<String>` | `Result<String>` | Generate SQL or return `UnsupportedDialectFeature` when a construct cannot be translated. Used by transpilation. |
 | `generate_pretty` | `(stmt: &Statement, dialect: Dialect) -> String` | `String` | Generate formatted SQL with indentation |
 | `transpile` | `(sql: &str, read: Dialect, write: Dialect) -> Result<String>` | `String` | Parse → transform → generate in one call |
 | `transpile_statements` | `(sql: &str, read: Dialect, write: Dialect) -> Result<Vec<String>>` | `Vec<String>` | Transpile multiple statements |
@@ -659,7 +660,8 @@ function renaming.
 | Variant | Fields | SQL |
 | --- | --- | --- |
 | `DateAdd` | `{ expr, interval, unit? }` | `DATE_ADD(d, INTERVAL 1 DAY)` |
-| `DateDiff` | `{ start, end, unit? }` | `DATE_DIFF(d1, d2)` |
+| `DateDiff` | `{ start, end, unit? }` | Counts date-part boundaries, e.g. T-SQL `DATEDIFF(day, start, end)`. Two-argument `DATEDIFF(end, start)` counts calendar days. SQLite translations use its native millisecond precision (and `unixepoch`, SQLite 3.38+). Checked transpilation rejects microsecond differences for SQLite, Trino, Presto, and Athena. |
+| `TimestampDiff` | `{ start, end, unit }` | Counts whole elapsed units, e.g. MySQL `TIMESTAMPDIFF(DAY, start, end)` or BigQuery `TIMESTAMP_DIFF(end, start, DAY)`. |
 | `DateTrunc` | `{ unit, expr }` | `DATE_TRUNC('month', d)` |
 | `DateSub` | `{ expr, interval, unit? }` | `DATE_SUB(d, INTERVAL 1 DAY)` |
 | `CurrentDate` | — | `CURRENT_DATE` |

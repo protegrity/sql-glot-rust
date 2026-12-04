@@ -10310,41 +10310,66 @@ impl Parser {
                     }
                 }
             }
-            "DATE_DIFF" | "DATEDIFF" | "TIMESTAMPDIFF" => {
+            "DATE_DIFF" | "DATEDIFF" | "TIMESTAMPDIFF" | "TIMESTAMP_DIFF" => {
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 let second = it.next()?;
-                let third = it.next();
-                // The spellings disagree on the argument order:
-                // `DATEDIFF(unit, start, end)` (T-SQL/Snowflake, also
-                // `DATE_DIFF` on DuckDB/Trino), `TIMESTAMPDIFF(unit, start,
-                // end)` and the two-argument `DATEDIFF(end, start)` (MySQL),
-                // and `DATE_DIFF(end, start, unit)` (BigQuery). The read
-                // dialect picks the order; an unknown one falls back to the
-                // position of the unit word.
-                let first_unit = Self::expr_to_datetime_field(&first);
-                let third_unit = third.as_ref().and_then(Self::expr_to_datetime_field);
-                let (start, end, unit) = match (self.dialect, third) {
-                    // BigQuery is the only spelling with the unit last.
-                    (Dialect::BigQuery, Some(_)) => (second, first, third_unit),
-                    // MySQL: `DATEDIFF(end, start)` (days) or
-                    // `TIMESTAMPDIFF(unit, start, end)`.
-                    (
-                        Dialect::Mysql | Dialect::SingleStore | Dialect::Doris | Dialect::StarRocks,
-                        Some(third_arg),
-                    ) if first_unit.is_some() => (second, third_arg, first_unit),
-                    (
-                        Dialect::Mysql | Dialect::SingleStore | Dialect::Doris | Dialect::StarRocks,
-                        None,
-                    ) => (second, first, None),
-                    (_, Some(third_arg)) if first_unit.is_some() => (second, third_arg, first_unit),
-                    (_, Some(_)) => (second, first, third_unit),
-                    (_, None) => (second, first, None),
-                };
-                TypedFunction::DateDiff {
-                    start: Box::new(start),
-                    end: Box::new(end),
-                    unit,
+                if let Some(third) = it.next() {
+                    if it.next().is_some() {
+                        return None;
+                    }
+                    let unit_last = self.dialect == Dialect::BigQuery
+                        || (self.dialect == Dialect::Ansi
+                            && upper == "DATE_DIFF"
+                            && self.date_diff_unit(&first).is_none());
+                    let (field, start, end) = if unit_last {
+                        (third, second, first)
+                    } else {
+                        (first, second, third)
+                    };
+                    // Leave dynamic units and unknown spellings as a generic call:
+                    // an unrecognized unit must never replace a date operand.
+                    let unit = self.date_diff_unit(&field)?;
+                    if self.dialect == Dialect::DuckDb && unit == DateTimeField::Week {
+                        // DuckDB counts groups of seven calendar days for WEEK,
+                        // not weekday boundaries or seven 24-hour periods.
+                        let date = |expr| {
+                            Box::new(Expr::Cast {
+                                expr: Box::new(expr),
+                                data_type: DataType::Date,
+                            })
+                        };
+                        TypedFunction::TimestampDiff {
+                            start: date(start),
+                            end: date(end),
+                            unit,
+                        }
+                    } else if matches!(
+                        self.dialect,
+                        Dialect::Trino | Dialect::Presto | Dialect::Athena | Dialect::Databricks
+                    ) || (upper.starts_with("TIMESTAMP")
+                        && self.dialect != Dialect::Snowflake)
+                    {
+                        TypedFunction::TimestampDiff {
+                            start: Box::new(start),
+                            end: Box::new(end),
+                            unit,
+                        }
+                    } else {
+                        TypedFunction::DateDiff {
+                            start: Box::new(start),
+                            end: Box::new(end),
+                            unit: Some(unit),
+                        }
+                    }
+                } else if matches!(upper.as_str(), "DATEDIFF" | "DATE_DIFF") {
+                    TypedFunction::DateDiff {
+                        start: Box::new(second),
+                        end: Box::new(first),
+                        unit: None,
+                    }
+                } else {
+                    return None;
                 }
             }
             "DATE_TRUNC" | "DATETRUNC" => {
@@ -10363,6 +10388,14 @@ impl Parser {
                 TypedFunction::DateTrunc {
                     unit,
                     expr: Box::new(expr),
+                }
+            }
+            "DATE_SUB" if self.dialect == Dialect::DuckDb && args.len() == 3 => {
+                let mut it = args.into_iter();
+                TypedFunction::TimestampDiff {
+                    unit: self.date_diff_unit(&it.next()?)?,
+                    start: Box::new(it.next()?),
+                    end: Box::new(it.next()?),
                 }
             }
             "DATE_SUB" | "DATESUB" => {
@@ -10923,39 +10956,53 @@ impl Parser {
         })
     }
 
-    /// Try to extract a DateTimeField from a column-name expression.
+    fn date_diff_unit(&self, expr: &Expr) -> Option<DateTimeField> {
+        if crate::dialects::is_tsql_family(self.dialect)
+            && let Expr::Column {
+                table: None, name, ..
+            } = expr
+        {
+            use DateTimeField::*;
+            match name.to_ascii_uppercase().as_str() {
+                "YY" | "YYYY" => return Some(Year),
+                "QQ" | "Q" => return Some(Quarter),
+                "MM" | "M" => return Some(Month),
+                "WK" | "WW" => return Some(Week),
+                "DD" | "D" | "DAYOFYEAR" | "DY" | "Y" | "WEEKDAY" | "DW" | "W" => return Some(Day),
+                "HH" => return Some(Hour),
+                "MI" | "N" => return Some(Minute),
+                "SS" | "S" => return Some(Second),
+                "MS" => return Some(Millisecond),
+                "MCS" => return Some(Microsecond),
+                "NS" => return Some(Nanosecond),
+                _ => {}
+            }
+        }
+        Self::expr_to_datetime_field(expr)
+    }
+
+    /// Try to extract a DateTimeField from a column name or string literal.
     fn expr_to_datetime_field(expr: &Expr) -> Option<DateTimeField> {
-        match expr {
+        let name = match expr {
             Expr::Column {
                 name, table: None, ..
-            } => match name.to_uppercase().as_str() {
-                "YEAR" => Some(DateTimeField::Year),
-                "QUARTER" => Some(DateTimeField::Quarter),
-                "MONTH" => Some(DateTimeField::Month),
-                "WEEK" => Some(DateTimeField::Week),
-                "DAY" => Some(DateTimeField::Day),
-                "HOUR" => Some(DateTimeField::Hour),
-                "MINUTE" => Some(DateTimeField::Minute),
-                "SECOND" => Some(DateTimeField::Second),
-                "MILLISECOND" => Some(DateTimeField::Millisecond),
-                "MICROSECOND" => Some(DateTimeField::Microsecond),
-                _ => None,
-            },
-            Expr::StringLiteral(s) | Expr::NationalStringLiteral(s) => {
-                match s.to_uppercase().as_str() {
-                    "YEAR" => Some(DateTimeField::Year),
-                    "QUARTER" => Some(DateTimeField::Quarter),
-                    "MONTH" => Some(DateTimeField::Month),
-                    "WEEK" => Some(DateTimeField::Week),
-                    "DAY" => Some(DateTimeField::Day),
-                    "HOUR" => Some(DateTimeField::Hour),
-                    "MINUTE" => Some(DateTimeField::Minute),
-                    "SECOND" => Some(DateTimeField::Second),
-                    "MILLISECOND" => Some(DateTimeField::Millisecond),
-                    "MICROSECOND" => Some(DateTimeField::Microsecond),
-                    _ => None,
-                }
             }
+            | Expr::StringLiteral(name)
+            | Expr::NationalStringLiteral(name) => name,
+            _ => return None,
+        };
+        match name.to_ascii_uppercase().as_str() {
+            "YEAR" => Some(DateTimeField::Year),
+            "QUARTER" => Some(DateTimeField::Quarter),
+            "MONTH" => Some(DateTimeField::Month),
+            "WEEK" => Some(DateTimeField::Week),
+            "DAY" => Some(DateTimeField::Day),
+            "HOUR" => Some(DateTimeField::Hour),
+            "MINUTE" => Some(DateTimeField::Minute),
+            "SECOND" => Some(DateTimeField::Second),
+            "MILLISECOND" => Some(DateTimeField::Millisecond),
+            "MICROSECOND" => Some(DateTimeField::Microsecond),
+            "NANOSECOND" => Some(DateTimeField::Nanosecond),
             _ => None,
         }
     }

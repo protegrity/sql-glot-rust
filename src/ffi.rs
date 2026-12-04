@@ -126,11 +126,10 @@ pub unsafe extern "C" fn sqlglot_generate(
     let dialect_enum = resolve_dialect(unsafe { cstr_to_option(dialect) });
 
     match serde_json::from_str::<crate::ast::Statement>(json_str) {
-        Ok(ast) if crate::validate_dialect_support(&ast, dialect_enum).is_ok() => {
-            to_c_string(crate::generate(&ast, dialect_enum))
-        }
+        Ok(ast) => crate::generate_checked(&ast, dialect_enum, false)
+            .map(to_c_string)
+            .unwrap_or(ptr::null_mut()),
         Err(_) => ptr::null_mut(),
-        _ => ptr::null_mut(),
     }
 }
 
@@ -157,11 +156,10 @@ pub unsafe extern "C" fn sqlglot_generate_pretty(
     let dialect_enum = resolve_dialect(unsafe { cstr_to_option(dialect) });
 
     match serde_json::from_str::<crate::ast::Statement>(json_str) {
-        Ok(ast) if crate::validate_dialect_support(&ast, dialect_enum).is_ok() => {
-            to_c_string(crate::generate_pretty(&ast, dialect_enum))
-        }
+        Ok(ast) => crate::generate_checked(&ast, dialect_enum, true)
+            .map(to_c_string)
+            .unwrap_or(ptr::null_mut()),
         Err(_) => ptr::null_mut(),
-        _ => ptr::null_mut(),
     }
 }
 

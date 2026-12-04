@@ -291,6 +291,7 @@ fn typed_function_canonical_name(func: &TypedFunction) -> &'static str {
     match func {
         TypedFunction::DateAdd { .. } => "DATE_ADD",
         TypedFunction::DateDiff { .. } => "DATE_DIFF",
+        TypedFunction::TimestampDiff { .. } => "TIMESTAMPDIFF",
         TypedFunction::DateTrunc { .. } => "DATE_TRUNC",
         TypedFunction::DateSub { .. } => "DATE_SUB",
         TypedFunction::CurrentDate => "CURRENT_DATE",
@@ -413,6 +414,11 @@ fn typed_function_args(func: &TypedFunction) -> Vec<Expr> {
             vec![*expr.clone(), *interval.clone()]
         }
         TypedFunction::DateDiff { start, end, .. } => vec![*start.clone(), *end.clone()],
+        TypedFunction::TimestampDiff { start, end, unit } => vec![
+            Expr::StringLiteral(format!("{unit:?}").to_uppercase()),
+            *start.clone(),
+            *end.clone(),
+        ],
         TypedFunction::StrToTime { expr, format } | TypedFunction::TimeToStr { expr, format } => {
             vec![*expr.clone(), *format.clone()]
         }
@@ -790,8 +796,7 @@ pub fn transpile_ext(
     let ast = crate::parser::parse(sql, parse_dialect)?;
     let transformed = transform(&ast, read_dialect, write_dialect);
     let gen_dialect = write_dialect.as_builtin().unwrap_or(Dialect::Ansi);
-    crate::validate_dialect_support(&transformed, gen_dialect)?;
-    Ok(crate::generator::generate(&transformed, gen_dialect))
+    crate::generate_checked(&transformed, gen_dialect, false)
 }
 
 /// Transpile multiple statements using [`DialectRef`], supporting custom plugins.
@@ -810,8 +815,7 @@ pub fn transpile_statements_ext(
     let mut results = Vec::with_capacity(stmts.len());
     for stmt in &stmts {
         let transformed = transform(stmt, read_dialect, write_dialect);
-        crate::validate_dialect_support(&transformed, gen_dialect)?;
-        results.push(crate::generator::generate(&transformed, gen_dialect));
+        results.push(crate::generate_checked(&transformed, gen_dialect, false)?);
     }
     Ok(results)
 }
