@@ -10315,29 +10315,36 @@ impl Parser {
                 let first = it.next()?;
                 let second = it.next()?;
                 let third = it.next();
-                if let Some(third_arg) = third {
-                    if upper == "DATEDIFF" {
-                        // DATEDIFF(unit, start, end) — TSQL/Snowflake
-                        let unit = Self::expr_to_datetime_field(&first);
-                        TypedFunction::DateDiff {
-                            start: Box::new(second),
-                            end: Box::new(third_arg),
-                            unit,
-                        }
-                    } else {
-                        let unit = Self::expr_to_datetime_field(&third_arg);
-                        TypedFunction::DateDiff {
-                            start: Box::new(first),
-                            end: Box::new(second),
-                            unit,
-                        }
-                    }
-                } else {
-                    TypedFunction::DateDiff {
-                        start: Box::new(first),
-                        end: Box::new(second),
-                        unit: None,
-                    }
+                // The spellings disagree on the argument order:
+                // `DATEDIFF(unit, start, end)` (T-SQL/Snowflake, also
+                // `DATE_DIFF` on DuckDB/Trino), `TIMESTAMPDIFF(unit, start,
+                // end)` and the two-argument `DATEDIFF(end, start)` (MySQL),
+                // and `DATE_DIFF(end, start, unit)` (BigQuery). The read
+                // dialect picks the order; an unknown one falls back to the
+                // position of the unit word.
+                let first_unit = Self::expr_to_datetime_field(&first);
+                let third_unit = third.as_ref().and_then(Self::expr_to_datetime_field);
+                let (start, end, unit) = match (self.dialect, third) {
+                    // BigQuery is the only spelling with the unit last.
+                    (Dialect::BigQuery, Some(_)) => (second, first, third_unit),
+                    // MySQL: `DATEDIFF(end, start)` (days) or
+                    // `TIMESTAMPDIFF(unit, start, end)`.
+                    (
+                        Dialect::Mysql | Dialect::SingleStore | Dialect::Doris | Dialect::StarRocks,
+                        Some(third_arg),
+                    ) if first_unit.is_some() => (second, third_arg, first_unit),
+                    (
+                        Dialect::Mysql | Dialect::SingleStore | Dialect::Doris | Dialect::StarRocks,
+                        None,
+                    ) => (second, first, None),
+                    (_, Some(third_arg)) if first_unit.is_some() => (second, third_arg, first_unit),
+                    (_, Some(_)) => (second, first, third_unit),
+                    (_, None) => (second, first, None),
+                };
+                TypedFunction::DateDiff {
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    unit,
                 }
             }
             "DATE_TRUNC" | "DATETRUNC" => {

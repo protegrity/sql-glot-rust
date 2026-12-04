@@ -2906,6 +2906,109 @@ impl Generator {
         self.write(name);
     }
 
+    /// The unit word of a date-difference call, defaulting to `DAY`.
+    fn gen_date_unit(&mut self, unit: Option<&DateTimeField>) {
+        match unit {
+            Some(field) => self.gen_datetime_field(field),
+            None => self.write_keyword("DAY"),
+        }
+    }
+
+    /// SQLite has only `JULIANDAY`; a unit is a factor on the day difference.
+    fn gen_sqlite_date_diff(&mut self, start: &Expr, end: &Expr, unit: Option<&DateTimeField>) {
+        let (op, factor) = match unit {
+            None | Some(DateTimeField::Day) => (None, ""),
+            Some(DateTimeField::Hour) => (Some("*"), "24.0"),
+            Some(DateTimeField::Minute) => (Some("*"), "1440.0"),
+            Some(DateTimeField::Second) => (Some("*"), "86400.0"),
+            Some(DateTimeField::Millisecond) => (Some("*"), "86400000.0"),
+            Some(DateTimeField::Microsecond) => (Some("*"), "86400000000.0"),
+            Some(DateTimeField::Week) => (Some("/"), "7.0"),
+            Some(DateTimeField::Month) => (Some("/"), "30.0"),
+            Some(DateTimeField::Quarter) => (Some("/"), "91.25"),
+            Some(DateTimeField::Year) => (Some("/"), "365.0"),
+            _ => (None, ""),
+        };
+        self.write_keyword("CAST(");
+        self.write("(");
+        self.write_keyword("JULIANDAY(");
+        self.gen_expr(end);
+        self.write(") - ");
+        self.write_keyword("JULIANDAY(");
+        self.gen_expr(start);
+        self.write("))");
+        if let Some(op) = op {
+            self.write(" ");
+            self.write(op);
+            self.write(" ");
+            self.write(factor);
+        }
+        self.write(" AS ");
+        self.write_keyword("INTEGER");
+        self.write(")");
+    }
+
+    /// PostgreSQL date difference. Units below a month are seconds of
+    /// `end - start`; calendar units use `AGE`, which is what makes a month
+    /// difference a calendar month rather than thirty days.
+    fn gen_pg_date_diff(&mut self, start: &Expr, end: &Expr, unit: Option<&DateTimeField>) {
+        match unit {
+            Some(DateTimeField::Month) | Some(DateTimeField::Quarter) => {
+                self.write_keyword("CAST(");
+                self.write_keyword("EXTRACT(YEAR FROM AGE(");
+                self.gen_expr(end);
+                self.write(", ");
+                self.gen_expr(start);
+                self.write(")) * 12 + EXTRACT(MONTH FROM AGE(");
+                self.gen_expr(end);
+                self.write(", ");
+                self.gen_expr(start);
+                self.write("))");
+                if matches!(unit, Some(DateTimeField::Quarter)) {
+                    self.write(" / 3");
+                }
+                self.write(" AS ");
+                self.write_keyword("BIGINT");
+                self.write(")");
+            }
+            Some(DateTimeField::Year) => {
+                self.write_keyword("CAST(EXTRACT(YEAR FROM AGE(");
+                self.gen_expr(end);
+                self.write(", ");
+                self.gen_expr(start);
+                self.write(")) AS ");
+                self.write_keyword("BIGINT");
+                self.write(")");
+            }
+            _ => {
+                let divisor = match unit {
+                    None | Some(DateTimeField::Day) => Some("86400"),
+                    Some(DateTimeField::Hour) => Some("3600"),
+                    Some(DateTimeField::Minute) => Some("60"),
+                    Some(DateTimeField::Second) => None,
+                    Some(DateTimeField::Week) => Some("604800"),
+                    _ => Some("86400"),
+                };
+                self.write_keyword("CAST(EXTRACT(EPOCH FROM (CAST(");
+                self.gen_expr(end);
+                self.write(" AS ");
+                self.write_keyword("TIMESTAMP");
+                self.write(") - CAST(");
+                self.gen_expr(start);
+                self.write(" AS ");
+                self.write_keyword("TIMESTAMP");
+                self.write(")))");
+                if let Some(divisor) = divisor {
+                    self.write(" / ");
+                    self.write(divisor);
+                }
+                self.write(" AS ");
+                self.write_keyword("BIGINT");
+                self.write(")");
+            }
+        }
+    }
+
     /// Generate SQL for a typed function expression.
     fn gen_typed_function(&mut self, func: &TypedFunction) {
         let dialect = self.dialect;
@@ -2923,6 +3026,23 @@ impl Generator {
         let is_hive_family = matches!(
             dialect,
             Some(Dialect::Hive) | Some(Dialect::Spark) | Some(Dialect::Databricks)
+        );
+        let is_sqlite = matches!(dialect, Some(Dialect::Sqlite));
+        // Dialects whose date difference is `DATE_DIFF('unit', start, end)`.
+        let is_date_diff_family = matches!(
+            dialect,
+            Some(Dialect::DuckDb)
+                | Some(Dialect::Trino)
+                | Some(Dialect::Presto)
+                | Some(Dialect::Athena)
+        );
+        // The PostgreSQL family: `EXTRACT(EPOCH …)` and `AGE` for calendar units.
+        let is_pg_family = matches!(
+            dialect,
+            Some(Dialect::Postgres)
+                | Some(Dialect::Redshift)
+                | Some(Dialect::Materialize)
+                | Some(Dialect::RisingWave)
         );
 
         match func {
@@ -2972,37 +3092,72 @@ impl Generator {
             TypedFunction::DateDiff { start, end, unit } => {
                 if is_tsql || is_snowflake {
                     self.write_keyword("DATEDIFF(");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_date_unit(unit.as_ref());
                     self.write(", ");
                     self.gen_expr(start);
                     self.write(", ");
                     self.gen_expr(end);
                     self.write(")");
                 } else if is_bigquery {
-                    self.write_keyword("DATE_DIFF(");
+                    // `DATE_DIFF` takes the date parts only; hour and finer
+                    // are `TIMESTAMP_DIFF`.
+                    let function = match unit {
+                        Some(
+                            DateTimeField::Hour
+                            | DateTimeField::Minute
+                            | DateTimeField::Second
+                            | DateTimeField::Millisecond
+                            | DateTimeField::Microsecond,
+                        ) => "TIMESTAMP_DIFF",
+                        _ => "DATE_DIFF",
+                    };
+                    self.write_keyword(function);
+                    self.write("(");
                     self.gen_expr(end);
                     self.write(", ");
                     self.gen_expr(start);
                     self.write(", ");
-                    if let Some(u) = unit {
-                        self.gen_datetime_field(u);
-                    } else {
-                        self.write_keyword("DAY");
-                    }
+                    self.gen_date_unit(unit.as_ref());
                     self.write(")");
-                } else {
-                    self.write_keyword("DATEDIFF(");
+                } else if is_mysql {
+                    if matches!(unit, None | Some(DateTimeField::Day)) {
+                        // MySQL's `DATEDIFF` counts days only, end first.
+                        self.write_keyword("DATEDIFF(");
+                        self.gen_expr(end);
+                        self.write(", ");
+                        self.gen_expr(start);
+                        self.write(")");
+                    } else {
+                        // The general form takes the unit first.
+                        self.write_keyword("TIMESTAMPDIFF(");
+                        self.gen_date_unit(unit.as_ref());
+                        self.write(", ");
+                        self.gen_expr(start);
+                        self.write(", ");
+                        self.gen_expr(end);
+                        self.write(")");
+                    }
+                } else if is_sqlite {
+                    self.gen_sqlite_date_diff(start, end, unit.as_ref());
+                } else if is_date_diff_family {
+                    self.write_keyword("DATE_DIFF(");
+                    self.write("'");
+                    self.gen_date_unit(unit.as_ref());
+                    self.write("', ");
                     self.gen_expr(start);
                     self.write(", ");
                     self.gen_expr(end);
-                    if let Some(u) = unit {
-                        self.write(", ");
-                        self.gen_datetime_field(u);
-                    }
+                    self.write(")");
+                } else if is_pg_family {
+                    self.gen_pg_date_diff(start, end, unit.as_ref());
+                } else {
+                    // No standard spelling; the T-SQL shape is the common one.
+                    self.write_keyword("DATEDIFF(");
+                    self.gen_date_unit(unit.as_ref());
+                    self.write(", ");
+                    self.gen_expr(start);
+                    self.write(", ");
+                    self.gen_expr(end);
                     self.write(")");
                 }
             }
