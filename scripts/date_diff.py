@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute transpiled date differences; SQLite is required, server engines are optional."""
+"""Execute transpiled date arithmetic; SQLite is required, server engines are optional."""
 import argparse
 import sqlite3
 import subprocess
@@ -30,7 +30,14 @@ def main():
             ("mysql", "TIMESTAMPDIFF(SECOND, '2025-01-01 00:00:01', '2025-01-01 00:00:00.100')", 0),
             ("tsql", "DATEDIFF(MONTH, NULL, '2025-01-01')", None),
         ]
-        if target != "sqlite":
+        if target == "sqlite":
+            cases.extend([
+                ("mysql", "TIMESTAMPADD(HOUR, 3, TIMESTAMP '2024-01-31 23:30:00')", "2024-02-01 02:30:00"),
+                ("mysql", "DATE_SUB('2024-01-31', INTERVAL -3 DAY)", "2024-02-03"),
+                ("mysql", "DATE_SUB('2024-01-31', INTERVAL n DAY) FROM (SELECT -3 AS n) AS t", "2024-02-03"),
+                ("duckdb", "DATE_ADD('2024-01-31', INTERVAL '3 DAY')", "2024-02-03"),
+            ])
+        else:
             cases.extend([
                 ("tsql", f"DATEDIFF(MICROSECOND, {second})", 1000000),
                 ("tsql", "DATEDIFF(MILLISECOND, '2025-01-01 00:00:00.000999', '2025-01-01 00:00:00.001000')", 1),
@@ -48,7 +55,7 @@ def main():
                 raw = subprocess.check_output(cmd, input=sql + ";", text=True).strip()
                 actual = None if raw in ("", "NULL") else int(raw)
             assert actual == expected, (read, target, expr, sql, expected, actual)
-        print(f"{target}: {len(cases)} date differences passed")
+        print(f"{target}: {len(cases)} date arithmetic cases passed")
 
 
 if __name__ == "__main__":

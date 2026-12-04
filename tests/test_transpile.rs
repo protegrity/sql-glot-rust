@@ -5597,3 +5597,196 @@ fn test_date_diff_native_signatures() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date arithmetic: DATE_ADD / DATEADD / TIMESTAMPADD argument handling
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The three spellings order their arguments differently, and a `INTERVAL n
+/// unit` argument carries the unit inside the value. Each case below must keep
+/// both the value and the unit; before this fix `TIMESTAMPADD(DAY, 3, d)` lost
+/// `d` entirely and `DATE_ADD(d, INTERVAL 3 DAY)` printed `INTERVAL` where the
+/// target wanted a number.
+#[test]
+fn test_date_add_interval_argument_forms() {
+    // TIMESTAMPADD(unit, interval, expr) — MySQL order.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT d + INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATETIME(d, '3 DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, d)",
+        "SELECT DATE_ADD('DAY', 3, d)",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+
+    // DATE_ADD(expr, INTERVAL n unit) — the interval's unit becomes `unit`.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT d + INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    // A non-literal interval multiplies a one-unit interval.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL n DAY)",
+        "SELECT d + (n * INTERVAL '1 DAY')",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+
+    // Subtraction normalises the same way.
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATEADD(DAY, -(3), d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT d - INTERVAL '3 DAY'",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE(d, -(3) || ' DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+
+    // A non-literal interval keeps the modifier string well-formed.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL n DAY)",
+        "SELECT DATE(d, (n) || ' DAY')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    // The three-argument `DATE_ADD(expr, n, unit)` carries its unit
+    // separately and normalises to the same output as the interval form.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, 3, DAY)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Mysql,
+        Dialect::Tsql,
+    );
+    // Each spelling survives its own dialect unchanged.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        Dialect::Ansi,
+        Dialect::Ansi,
+    );
+    validate_with_dialect(
+        "SELECT DATEADD(DAY, 3, d)",
+        "SELECT DATEADD(DAY, 3, d)",
+        Dialect::Tsql,
+        Dialect::Tsql,
+    );
+}
+
+#[test]
+fn date_arithmetic_preserves_timestamp_results() {
+    let sql = "SELECT TIMESTAMPADD(HOUR, 3, TIMESTAMP '2024-01-31 23:30:00')";
+    validate_with_dialect(
+        sql,
+        "SELECT TIMESTAMP_ADD(TIMESTAMP '2024-01-31 23:30:00', INTERVAL 3 HOUR)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        sql,
+        "SELECT DATETIME('2024-01-31 23:30:00', '3 HOUR')",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMP_ADD(ts, INTERVAL n DAY)",
+        "SELECT TIMESTAMPADD(DAY, n, ts)",
+        Dialect::BigQuery,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(MONTH, 1, ts)",
+        "SELECT TIMESTAMP(DATETIME_ADD(DATETIME(ts), INTERVAL 1 MONTH))",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+}
+
+#[test]
+fn date_arithmetic_normalizes_quoted_units_once() {
+    for interval in ["INTERVAL '3 DAY'", "INTERVAL 3 DAY"] {
+        validate_with_dialect(
+            &format!("SELECT DATE_ADD(d, {interval})"),
+            "SELECT d + INTERVAL '3 DAY'",
+            Dialect::DuckDb,
+            Dialect::Postgres,
+        );
+        assert!(matches!(
+            transpile(
+                "SELECT DATE_ADD(d, INTERVAL '1 month 2 days')",
+                Dialect::DuckDb,
+                Dialect::Tsql
+            ),
+            Err(SqlglotError::UnsupportedDialectFeature(_))
+        ));
+    }
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL '-3 hours')",
+        "SELECT DATEADD(HOUR, -(-3), d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL '1 month 2 days')",
+        "SELECT d + INTERVAL '1 month 2 days'",
+        Dialect::DuckDb,
+        Dialect::Postgres,
+    );
+}
+
+#[test]
+fn date_arithmetic_negates_sqlite_amount_before_formatting() {
+    for amount in ["-3", "n"] {
+        validate_with_dialect(
+            &format!("SELECT DATE_SUB(d, INTERVAL {amount} DAY)"),
+            &format!("SELECT DATE(d, -({amount}) || ' DAY')"),
+            Dialect::Mysql,
+            Dialect::Sqlite,
+        );
+    }
+}

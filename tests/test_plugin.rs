@@ -33,6 +33,8 @@ impl DialectPlugin for FuncDialect {
         match name.to_uppercase().as_str() {
             "NOW" => Some("GET_CURRENT_TS".to_string()),
             "LENGTH" => Some("CHAR_COUNT".to_string()),
+            "DATE_ADD" => Some("ADD_INTERVAL".to_string()),
+            "TIMESTAMPADD" => Some("SHIFT_TIMESTAMP".to_string()),
             _ => None,
         }
     }
@@ -325,6 +327,21 @@ fn test_custom_function_mapping_length() {
     .unwrap();
 
     assert_eq!(result, "SELECT CHAR_COUNT(name) FROM users");
+}
+
+#[test]
+fn renamed_date_arithmetic_preserves_unit_and_operand_order() {
+    register_dialect(FuncDialect);
+    let result = transpile_ext(
+        "SELECT DATE_ADD(d, INTERVAL '3 hours'), TIMESTAMPADD(MINUTE, n, ts)",
+        &DialectRef::BuiltIn(Dialect::DuckDb),
+        &DialectRef::custom("funcdialect"),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        "SELECT ADD_INTERVAL(d, INTERVAL 3 HOUR), SHIFT_TIMESTAMP(MINUTE, n, ts)"
+    );
 }
 
 #[test]

@@ -10278,34 +10278,41 @@ impl Parser {
         let upper = name.to_uppercase();
         let tf = match upper.as_str() {
             // ── Date/Time ──────────────────────────────────────────
-            "DATE_ADD" | "DATEADD" | "TIMESTAMPADD" => {
+            "DATE_ADD" | "DATEADD" | "TIMESTAMPADD" | "TIMESTAMP_ADD" => {
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 let second = it.next()?;
                 let third = it.next();
-                // Handle DATEADD(unit, interval, expr) — TSQL/Snowflake arg order
-                if upper == "DATEADD" {
-                    if let Some(third_arg) = third {
-                        // 3-arg: DATEADD(unit, interval, expr)
-                        let unit = Self::expr_to_datetime_field(&first);
-                        TypedFunction::DateAdd {
-                            expr: Box::new(third_arg),
-                            interval: Box::new(second),
-                            unit,
-                        }
-                    } else {
-                        TypedFunction::DateAdd {
-                            expr: Box::new(first),
-                            interval: Box::new(second),
-                            unit: None,
-                        }
+                if it.next().is_some() {
+                    return None;
+                }
+                let unit_first = matches!(upper.as_str(), "DATEADD" | "TIMESTAMPADD")
+                    || (upper == "DATE_ADD"
+                        && matches!(
+                            self.dialect,
+                            Dialect::Trino | Dialect::Presto | Dialect::Athena
+                        ));
+                let (expr, unit) = match third {
+                    Some(date) if unit_first => (date, Some(self.date_part_unit(&first)?)),
+                    Some(field) if upper == "DATE_ADD" => {
+                        (first, Some(Self::expr_to_datetime_field(&field)?))
+                    }
+                    None if upper != "TIMESTAMPADD" => (first, None),
+                    _ => return None,
+                };
+                let (interval, unit) = Self::date_interval(second, unit);
+                let expr = Box::new(expr);
+                let interval = Box::new(interval);
+                if matches!(upper.as_str(), "TIMESTAMPADD" | "TIMESTAMP_ADD") {
+                    TypedFunction::TimestampAdd {
+                        expr,
+                        interval,
+                        unit: unit?,
                     }
                 } else {
-                    // DATE_ADD(expr, interval [, unit])
-                    let unit = third.as_ref().and_then(Self::expr_to_datetime_field);
                     TypedFunction::DateAdd {
-                        expr: Box::new(first),
-                        interval: Box::new(second),
+                        expr,
+                        interval,
                         unit,
                     }
                 }
@@ -10321,7 +10328,7 @@ impl Parser {
                     let unit_last = self.dialect == Dialect::BigQuery
                         || (self.dialect == Dialect::Ansi
                             && upper == "DATE_DIFF"
-                            && self.date_diff_unit(&first).is_none());
+                            && self.date_part_unit(&first).is_none());
                     let (field, start, end) = if unit_last {
                         (third, second, first)
                     } else {
@@ -10329,7 +10336,7 @@ impl Parser {
                     };
                     // Leave dynamic units and unknown spellings as a generic call:
                     // an unrecognized unit must never replace a date operand.
-                    let unit = self.date_diff_unit(&field)?;
+                    let unit = self.date_part_unit(&field)?;
                     if self.dialect == Dialect::DuckDb && unit == DateTimeField::Week {
                         // DuckDB counts groups of seven calendar days for WEEK,
                         // not weekday boundaries or seven 24-hour periods.
@@ -10393,7 +10400,7 @@ impl Parser {
             "DATE_SUB" if self.dialect == Dialect::DuckDb && args.len() == 3 => {
                 let mut it = args.into_iter();
                 TypedFunction::TimestampDiff {
-                    unit: self.date_diff_unit(&it.next()?)?,
+                    unit: self.date_part_unit(&it.next()?)?,
                     start: Box::new(it.next()?),
                     end: Box::new(it.next()?),
                 }
@@ -10402,11 +10409,17 @@ impl Parser {
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 let second = it.next()?;
-                let third = it.next();
-                let unit = third.as_ref().and_then(Self::expr_to_datetime_field);
+                let unit = match it.next() {
+                    Some(field) => Some(Self::expr_to_datetime_field(&field)?),
+                    None => None,
+                };
+                if it.next().is_some() {
+                    return None;
+                }
+                let (interval, unit) = Self::date_interval(second, unit);
                 TypedFunction::DateSub {
                     expr: Box::new(first),
-                    interval: Box::new(second),
+                    interval: Box::new(interval),
                     unit,
                 }
             }
@@ -10956,7 +10969,29 @@ impl Parser {
         })
     }
 
-    fn date_diff_unit(&self, expr: &Expr) -> Option<DateTimeField> {
+    fn date_interval(expr: Expr, unit: Option<DateTimeField>) -> (Expr, Option<DateTimeField>) {
+        let Expr::Interval { value, unit: inner } = expr else {
+            return (expr, unit);
+        };
+        if let Some(field) = unit.or(inner) {
+            return (*value, Some(field));
+        }
+        // A quoted interval may carry its own unit, or several components.
+        // Only split a single numeric amount; keep other intervals intact.
+        if let Expr::StringLiteral(text) = value.as_ref() {
+            let mut parts = text.split_whitespace();
+            if let (Some(amount), Some(field), None) = (parts.next(), parts.next(), parts.next())
+                && amount.parse::<f64>().is_ok_and(f64::is_finite)
+                && let Some(field) =
+                    Self::datetime_field_from_name(field.strip_suffix(['s', 'S']).unwrap_or(field))
+            {
+                return (Expr::Number(amount.to_owned()), Some(field));
+            }
+        }
+        (Expr::Interval { value, unit: None }, None)
+    }
+
+    fn date_part_unit(&self, expr: &Expr) -> Option<DateTimeField> {
         if crate::dialects::is_tsql_family(self.dialect)
             && let Expr::Column {
                 table: None, name, ..
@@ -10991,6 +11026,10 @@ impl Parser {
             | Expr::NationalStringLiteral(name) => name,
             _ => return None,
         };
+        Self::datetime_field_from_name(name)
+    }
+
+    fn datetime_field_from_name(name: &str) -> Option<DateTimeField> {
         match name.to_ascii_uppercase().as_str() {
             "YEAR" => Some(DateTimeField::Year),
             "QUARTER" => Some(DateTimeField::Quarter),

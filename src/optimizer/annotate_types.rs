@@ -883,11 +883,9 @@ fn infer_typed_function_type(func: &TypedFunction, ann: &TypeAnnotations) -> Opt
         TypedFunction::TimestampDiff { .. } => Some(DataType::BigInt),
         TypedFunction::CurrentDate => Some(DataType::Date),
         TypedFunction::CurrentTime => Some(DataType::Time { precision: None }),
-        TypedFunction::CurrentTimestamp => Some(DataType::Timestamp {
-            precision: None,
-            with_tz: false,
-        }),
-        TypedFunction::StrToTime { .. } => Some(DataType::Timestamp {
+        TypedFunction::CurrentTimestamp
+        | TypedFunction::TimestampAdd { .. }
+        | TypedFunction::StrToTime { .. } => Some(DataType::Timestamp {
             precision: None,
             with_tz: false,
         }),
