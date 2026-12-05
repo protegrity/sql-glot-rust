@@ -3100,6 +3100,32 @@ impl Generator {
         self.write(&sql);
     }
 
+    /// `GREATEST`/`LEAST` on SQLite.
+    ///
+    /// SQLite has neither scalar function, but its `MAX`/`MIN` take several
+    /// arguments — and return NULL when any argument is NULL, while
+    /// `GREATEST`/`LEAST` skip NULLs. Rotating the arguments through
+    /// `COALESCE` puts a non-NULL one first at each position, which restores
+    /// the skipping; this is the rewrite Python sqlglot uses.
+    fn gen_sqlite_extreme(&mut self, function: &str, exprs: &[Expr]) {
+        self.write_keyword(function);
+        self.write("(");
+        for rotation in 0..exprs.len() {
+            if rotation > 0 {
+                self.write(", ");
+            }
+            self.write_keyword("COALESCE(");
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.gen_expr(&exprs[(i + rotation) % exprs.len()]);
+            }
+            self.write(")");
+        }
+        self.write(")");
+    }
+
     /// Generate SQL for a typed function expression.
     fn gen_typed_function(&mut self, func: &TypedFunction) {
         let dialect = self.dialect;
@@ -3118,6 +3144,7 @@ impl Generator {
             dialect,
             Some(Dialect::Hive) | Some(Dialect::Spark) | Some(Dialect::Databricks)
         );
+        let is_sqlite = matches!(dialect, Some(Dialect::Sqlite));
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
@@ -3205,13 +3232,14 @@ impl Generator {
                     // only valid spelling, matching the sibling CurrentDate /
                     // CurrentTime arms above.
                     self.write_keyword("CURRENT_TIMESTAMP");
+                } else if is_sqlite {
+                    // SQLite has no `NOW()`: `CURRENT_TIMESTAMP` is the
+                    // keyword, and `CURRENT_TIMESTAMP()` is not its grammar.
+                    self.write_keyword("CURRENT_TIMESTAMP");
                 } else if is_mysql
                     || matches!(
                         dialect,
-                        Some(Dialect::Postgres)
-                            | Some(Dialect::DuckDb)
-                            | Some(Dialect::Sqlite)
-                            | Some(Dialect::Redshift)
+                        Some(Dialect::Postgres) | Some(Dialect::DuckDb) | Some(Dialect::Redshift)
                     )
                 {
                     self.write_keyword("NOW()");
@@ -3883,14 +3911,22 @@ impl Generator {
                 self.write(")");
             }
             TypedFunction::Greatest { exprs } => {
-                self.write_keyword("GREATEST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MAX", exprs);
+                } else {
+                    self.write_keyword("GREATEST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Least { exprs } => {
-                self.write_keyword("LEAST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MIN", exprs);
+                } else {
+                    self.write_keyword("LEAST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Mod { left, right } => {
                 self.write_keyword("MOD(");

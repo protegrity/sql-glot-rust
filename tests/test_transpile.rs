@@ -5790,3 +5790,55 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SQLite function availability: CURRENT_TIMESTAMP and GREATEST/LEAST
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `NOW()`, and `sqlite3` rejects it (`no such function: NOW`).
+/// The bare `CURRENT_TIMESTAMP` keyword is what it has. It also has no scalar
+/// `GREATEST`/`LEAST`: its `MAX`/`MIN` take several arguments but return NULL
+/// if any is NULL, so the COALESCE rotation restores the NULL-skipping those
+/// functions promise (Python sqlglot's rewrite).
+#[test]
+fn sqlite_current_timestamp_and_extremes() {
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT CURRENT_TIMESTAMP",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // The other targets that had `NOW()` keep it.
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT NOW()",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT MAX(COALESCE(a, b), COALESCE(b, a))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a, b, c)",
+        "SELECT MAX(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a, b, c)",
+        "SELECT MIN(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // A target that has the functions keeps them.
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT GREATEST(a, b)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
