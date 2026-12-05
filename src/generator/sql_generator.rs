@@ -1968,6 +1968,89 @@ impl Generator {
         }
     }
 
+    /// `POSITION` and `STRPOS` for the target.
+    ///
+    /// Both take a needle and a haystack; `POSITION` spells it needle-first,
+    /// `STRPOS` haystack-first. SQLite, BigQuery, Oracle and the Hive family
+    /// have `INSTR(haystack, needle)`, MySQL `LOCATE(needle, haystack)`, and
+    /// T-SQL/Snowflake `CHARINDEX(needle, haystack)`; PostgreSQL, DuckDB and
+    /// Trino keep the two native spellings. Returns whether it wrote the call.
+    fn gen_string_position(&mut self, name: &str, args: &[Expr]) -> bool {
+        let Some((needle, haystack)) = Self::position_arguments(name, args) else {
+            return false;
+        };
+        use Dialect::*;
+        match self.dialect.unwrap_or(Ansi) {
+            Tsql | Fabric | Snowflake => {
+                self.write_keyword("CHARINDEX(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Mysql | SingleStore | Doris | StarRocks => {
+                self.write_keyword("LOCATE(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Sqlite | BigQuery | Oracle | Hive | Spark | Databricks => {
+                self.write_keyword("INSTR(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            DuckDb | Trino | Presto | Athena => {
+                self.write_keyword("STRPOS(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            _ => {
+                self.write_keyword("POSITION(");
+                self.gen_expr(needle);
+                self.write(" ");
+                self.write_keyword("IN ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+        }
+        true
+    }
+
+    /// The `(needle, haystack)` of a position call.
+    ///
+    /// `POSITION` may arrive as two arguments or as the standard
+    /// `POSITION(needle IN haystack)` shape, which the generic argument parser
+    /// reads as one `IN` list; `STRPOS` is always haystack-first.
+    fn position_arguments<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, &'a Expr)> {
+        let needle_first = |args: &'a [Expr]| match args {
+            [needle, haystack] => Some((needle, haystack)),
+            [
+                Expr::InList {
+                    expr,
+                    list,
+                    negated: false,
+                },
+            ] if list.len() == 1 => Some((expr.as_ref(), &list[0])),
+            _ => None,
+        };
+        match name.to_uppercase().as_str() {
+            // A transform may have renamed `POSITION` for the target already;
+            // the three needle-first names are read the same way.
+            "POSITION" | "CHARINDEX" | "LOCATE" => needle_first(args),
+            // `STRPOS` and `INSTR` take the haystack first.
+            "STRPOS" | "INSTR" => match args {
+                [haystack, needle] => Some((needle, haystack)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -2228,6 +2311,20 @@ impl Generator {
                 order_by,
                 within_group,
             } => {
+                // `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)`
+                // are the same operation with the arguments in opposite orders,
+                // and each target has its own function and order. The flat
+                // `POSITION(needle, haystack)` two-argument form is the same
+                // call.
+                if !*distinct
+                    && filter.is_none()
+                    && over.is_none()
+                    && order_by.is_empty()
+                    && !*within_group
+                    && self.gen_string_position(name, args)
+                {
+                    return;
+                }
                 self.write(name);
                 self.write("(");
                 if *distinct {

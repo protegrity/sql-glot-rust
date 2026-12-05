@@ -5790,3 +5790,62 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// POSITION / STRPOS: each target's function and argument order
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)` are one
+/// operation with the arguments in opposite orders, and the targets disagree on
+/// both the name and the order: MySQL `LOCATE(needle, haystack)`, SQLite,
+/// BigQuery, Hive `INSTR(haystack, needle)`, T-SQL/Snowflake
+/// `CHARINDEX(needle, haystack)`, PostgreSQL `POSITION(… IN …)`, DuckDB/Trino
+/// `STRPOS`. 0.12.0 passed the `POSITION(… IN …)` form through as
+/// `CHARINDEX('a' IN (s))` on T-SQL — invalid — and `STRPOS` unchanged to every
+/// target.
+#[test]
+fn position_and_strpos_map_to_each_target() {
+    // The standard `POSITION(needle IN haystack)` form.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT POSITION('a' IN s)", expected, Dialect::Ansi, target);
+    }
+
+    // The flat two-argument spelling is the same call.
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT LOCATE('a', s)",
+        Dialect::Postgres,
+        Dialect::Mysql,
+    );
+
+    // `STRPOS` takes the haystack first and maps to the same functions.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT STRPOS(s, 'a')", expected, Dialect::Postgres, target);
+    }
+}
