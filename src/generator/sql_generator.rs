@@ -1968,6 +1968,169 @@ impl Generator {
         }
     }
 
+    /// `POSITION` and `STRPOS` for the target.
+    ///
+    /// Both take a needle and a haystack; `POSITION` spells it needle-first,
+    /// `STRPOS` haystack-first. SQLite, BigQuery, Oracle and the Hive family
+    /// have `INSTR(haystack, needle)`, MySQL `LOCATE(needle, haystack)`, and
+    /// T-SQL/Snowflake `CHARINDEX(needle, haystack)`; PostgreSQL, DuckDB and
+    /// Trino keep the two native spellings. Returns whether it wrote the call.
+    fn gen_string_position(&mut self, name: &str, args: &[Expr]) -> bool {
+        let Some((needle, haystack)) = Self::position_arguments(name, args) else {
+            return false;
+        };
+        use Dialect::*;
+        match self.dialect.unwrap_or(Ansi) {
+            Tsql | Fabric | Snowflake => {
+                self.write_keyword("CHARINDEX(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Mysql | SingleStore | Doris | StarRocks => {
+                self.write_keyword("LOCATE(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Sqlite | BigQuery | Oracle | Hive | Spark | Databricks => {
+                self.write_keyword("INSTR(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            DuckDb | Trino | Presto | Athena => {
+                self.write_keyword("STRPOS(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            _ => {
+                self.write_keyword("POSITION(");
+                self.gen_expr(needle);
+                self.write(" ");
+                self.write_keyword("IN ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+        }
+        true
+    }
+
+    /// The `(needle, haystack)` of a position call.
+    ///
+    /// `POSITION` may arrive as two arguments or as the standard
+    /// `POSITION(needle IN haystack)` shape, which the generic argument parser
+    /// reads as one `IN` list; `STRPOS` is always haystack-first.
+    fn position_arguments<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, &'a Expr)> {
+        let needle_first = |args: &'a [Expr]| match args {
+            [needle, haystack] => Some((needle, haystack)),
+            [
+                Expr::InList {
+                    expr,
+                    list,
+                    negated: false,
+                },
+            ] if list.len() == 1 => Some((expr.as_ref(), &list[0])),
+            _ => None,
+        };
+        match name.to_uppercase().as_str() {
+            // A transform may have renamed `POSITION` for the target already;
+            // the three needle-first names are read the same way.
+            "POSITION" | "CHARINDEX" | "LOCATE" => needle_first(args),
+            // `STRPOS` and `INSTR` take the haystack first.
+            "STRPOS" | "INSTR" => match args {
+                [haystack, needle] => Some((needle, haystack)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `EXTRACT` on SQLite.
+    ///
+    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, which
+    /// returns text, so each is cast to an integer. `%w` is Sunday-based 0–6,
+    /// which is the numbering `DOW` promises, and `%j` is the one-based day of
+    /// year. Quarter has no `STRFTIME` code: it is `(month + 2) / 3`.
+    ///
+    /// A typed date/timestamp literal is unwrapped first: SQLite's `CAST(… AS
+    /// DATE)` is not a date value, so `STRFTIME` on it would not read the text.
+    fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        let value = match expr {
+            Expr::Cast {
+                expr: value,
+                data_type: DataType::Date | DataType::Timestamp { .. } | DataType::DateTime,
+            } if matches!(value.as_ref(), Expr::StringLiteral(_)) => value.as_ref(),
+            other => other,
+        };
+        let strftime = |g: &mut Self, code: &str| {
+            g.write_keyword("CAST(STRFTIME(");
+            g.write("'");
+            g.write(code);
+            g.write("', ");
+            g.gen_expr(value);
+            g.write(") AS ");
+            g.write_keyword("INTEGER");
+            g.write(")");
+        };
+        match field {
+            DateTimeField::Year => strftime(self, "%Y"),
+            DateTimeField::Month => strftime(self, "%m"),
+            DateTimeField::Day => strftime(self, "%d"),
+            DateTimeField::DayOfWeek => strftime(self, "%w"),
+            DateTimeField::DayOfYear => strftime(self, "%j"),
+            DateTimeField::Hour => strftime(self, "%H"),
+            DateTimeField::Minute => strftime(self, "%M"),
+            DateTimeField::Second => strftime(self, "%S"),
+            DateTimeField::Quarter => {
+                self.write_keyword("CAST((CAST(STRFTIME('%m', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 2) / 3 AS ");
+                self.write_keyword("INTEGER");
+                self.write(")");
+            }
+            DateTimeField::Week => {
+                // ISO week: the week number of the Thursday of that week. The
+                // Thursday is `3 - ((%w + 6) % 7)` days away from the date.
+                self.write_keyword("CAST((CAST(STRFTIME('%j', DATE(");
+                self.gen_expr(value);
+                self.write(", (3 - ((CAST(STRFTIME('%w', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 6) % 7)) || ' days')) AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 6) / 7 AS ");
+                self.write_keyword("INTEGER");
+                self.write(")");
+            }
+            _ => {
+                // No `STRFTIME` code: week (ISO), epoch, the sub-second units
+                // and the timezone fields. Refuse rather than emit an `EXTRACT`
+                // SQLite cannot parse.
+                self.unsupported.get_or_insert_with(|| {
+                    format!(
+                        "EXTRACT({}) has no exact translation for Sqlite",
+                        Self::datetime_field_name(field)
+                    )
+                });
+                self.write_keyword("EXTRACT(");
+                self.gen_datetime_field(field);
+                self.write(" ");
+                self.write_keyword("FROM ");
+                self.gen_expr(value);
+                self.write(")");
+            }
+        }
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -2228,6 +2391,20 @@ impl Generator {
                 order_by,
                 within_group,
             } => {
+                // `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)`
+                // are the same operation with the arguments in opposite orders,
+                // and each target has its own function and order. The flat
+                // `POSITION(needle, haystack)` two-argument form is the same
+                // call.
+                if !*distinct
+                    && filter.is_none()
+                    && over.is_none()
+                    && order_by.is_empty()
+                    && !*within_group
+                    && self.gen_string_position(name, args)
+                {
+                    return;
+                }
                 self.write(name);
                 self.write("(");
                 if *distinct {
@@ -2621,6 +2798,118 @@ impl Generator {
                             // with no Oracle equivalent (EPOCH, MILLI/MICRO/NANO, bare
                             // TIMEZONE) fall through to a native EXTRACT Oracle rejects — a
                             // fail-safe hard error rather than silently-wrong output.
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(self.dialect, Some(Dialect::Sqlite)) {
+                    self.gen_sqlite_extract(field, expr);
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Mysql)
+                        | Some(Dialect::SingleStore)
+                        | Some(Dialect::Doris)
+                        | Some(Dialect::StarRocks)
+                ) {
+                    // MySQL's `EXTRACT` has no DAYOFWEEK/DAYOFYEAR fields.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write("(DAYOFWEEK(");
+                            self.gen_expr(expr);
+                            self.write(") - 1)");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write("DAYOFYEAR(");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Trino) | Some(Dialect::Presto) | Some(Dialect::Athena)
+                ) {
+                    // Trino numbers DOW 1=Monday..7=Sunday; the `EXTRACT`
+                    // contract here is 0=Sunday, so Sunday wraps to 0.
+                    if matches!(field, DateTimeField::DayOfWeek) {
+                        self.write("(EXTRACT(DOW FROM ");
+                        self.gen_expr(expr);
+                        self.write(") % 7)");
+                    } else {
+                        self.write_keyword("EXTRACT(");
+                        self.gen_datetime_field(field);
+                        self.write(" ");
+                        self.write_keyword("FROM ");
+                        self.gen_expr(expr);
+                        self.write(")");
+                    }
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Spark) | Some(Dialect::Databricks)
+                ) {
+                    // Spark numbers DOW 1=Sunday..7=Saturday.
+                    if matches!(field, DateTimeField::DayOfWeek) {
+                        self.write("(EXTRACT(DOW FROM ");
+                        self.gen_expr(expr);
+                        self.write(") - 1)");
+                    } else {
+                        self.write_keyword("EXTRACT(");
+                        self.gen_datetime_field(field);
+                        self.write(" ");
+                        self.write_keyword("FROM ");
+                        self.gen_expr(expr);
+                        self.write(")");
+                    }
+                } else if matches!(self.dialect, Some(Dialect::BigQuery)) {
+                    // BigQuery's fields are DAYOFWEEK (1=Sunday..7=Saturday) and
+                    // DAYOFYEAR; `DOW`/`DOY` are not fields it accepts.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write("(EXTRACT(DAYOFWEEK FROM ");
+                            self.gen_expr(expr);
+                            self.write(") - 1)");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write("EXTRACT(DAYOFYEAR FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(self.dialect, Some(Dialect::Snowflake)) {
+                    // `DOW`/`DOY` are not Snowflake date parts; the functions
+                    // are DAYOFWEEK (0=Sunday..6=Saturday) and DAYOFYEAR, and
+                    // DATE_PART is the Snowflake spelling for them.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write_keyword("DATE_PART(DAYOFWEEK, ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write_keyword("DATE_PART(DAYOFYEAR, ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
                             self.write_keyword("EXTRACT(");
                             self.gen_datetime_field(field);
                             self.write(" ");
@@ -3100,6 +3389,32 @@ impl Generator {
         self.write(&sql);
     }
 
+    /// `GREATEST`/`LEAST` on SQLite.
+    ///
+    /// SQLite has neither scalar function, but its `MAX`/`MIN` take several
+    /// arguments — and return NULL when any argument is NULL, while
+    /// `GREATEST`/`LEAST` skip NULLs. Rotating the arguments through
+    /// `COALESCE` puts a non-NULL one first at each position, which restores
+    /// the skipping; this is the rewrite Python sqlglot uses.
+    fn gen_sqlite_extreme(&mut self, function: &str, exprs: &[Expr]) {
+        self.write_keyword(function);
+        self.write("(");
+        for rotation in 0..exprs.len() {
+            if rotation > 0 {
+                self.write(", ");
+            }
+            self.write_keyword("COALESCE(");
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.gen_expr(&exprs[(i + rotation) % exprs.len()]);
+            }
+            self.write(")");
+        }
+        self.write(")");
+    }
+
     /// Generate SQL for a typed function expression.
     fn gen_typed_function(&mut self, func: &TypedFunction) {
         let dialect = self.dialect;
@@ -3118,6 +3433,7 @@ impl Generator {
             dialect,
             Some(Dialect::Hive) | Some(Dialect::Spark) | Some(Dialect::Databricks)
         );
+        let is_sqlite = matches!(dialect, Some(Dialect::Sqlite));
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
@@ -3205,13 +3521,14 @@ impl Generator {
                     // only valid spelling, matching the sibling CurrentDate /
                     // CurrentTime arms above.
                     self.write_keyword("CURRENT_TIMESTAMP");
+                } else if is_sqlite {
+                    // SQLite has no `NOW()`: `CURRENT_TIMESTAMP` is the
+                    // keyword, and `CURRENT_TIMESTAMP()` is not its grammar.
+                    self.write_keyword("CURRENT_TIMESTAMP");
                 } else if is_mysql
                     || matches!(
                         dialect,
-                        Some(Dialect::Postgres)
-                            | Some(Dialect::DuckDb)
-                            | Some(Dialect::Sqlite)
-                            | Some(Dialect::Redshift)
+                        Some(Dialect::Postgres) | Some(Dialect::DuckDb) | Some(Dialect::Redshift)
                     )
                 {
                     self.write_keyword("NOW()");
@@ -3883,14 +4200,22 @@ impl Generator {
                 self.write(")");
             }
             TypedFunction::Greatest { exprs } => {
-                self.write_keyword("GREATEST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MAX", exprs);
+                } else {
+                    self.write_keyword("GREATEST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Least { exprs } => {
-                self.write_keyword("LEAST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MIN", exprs);
+                } else {
+                    self.write_keyword("LEAST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Mod { left, right } => {
                 self.write_keyword("MOD(");
