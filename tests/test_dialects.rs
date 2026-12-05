@@ -2181,9 +2181,10 @@ fn test_complex_select_identity_all_dialects() {
             assert_identity(sql, *dialect);
         }
     }
-    // EXTRACT identity - T-SQL/Fabric use DATEPART instead, so skip those
+    // EXTRACT identity — T-SQL/Fabric use DATEPART and SQLite has no EXTRACT
+    // (it spells the field with STRFTIME), so skip those.
     for dialect in Dialect::all() {
-        if !matches!(dialect, Dialect::Tsql | Dialect::Fabric) {
+        if !matches!(dialect, Dialect::Tsql | Dialect::Fabric | Dialect::Sqlite) {
             assert_identity("SELECT EXTRACT(YEAR FROM d) FROM t", *dialect);
         }
     }

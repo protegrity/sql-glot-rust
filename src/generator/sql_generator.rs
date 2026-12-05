@@ -1968,6 +1968,71 @@ impl Generator {
         }
     }
 
+    /// `EXTRACT` on SQLite.
+    ///
+    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, which
+    /// returns text, so each is cast to an integer. `%w` is Sunday-based 0–6,
+    /// which is the numbering `DOW` promises, and `%j` is the one-based day of
+    /// year. Quarter has no `STRFTIME` code: it is `(month + 2) / 3`.
+    ///
+    /// A typed date/timestamp literal is unwrapped first: SQLite's `CAST(… AS
+    /// DATE)` is not a date value, so `STRFTIME` on it would not read the text.
+    fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        let value = match expr {
+            Expr::Cast {
+                expr: value,
+                data_type: DataType::Date | DataType::Timestamp { .. } | DataType::DateTime,
+            } if matches!(value.as_ref(), Expr::StringLiteral(_)) => value.as_ref(),
+            other => other,
+        };
+        let strftime = |g: &mut Self, code: &str| {
+            g.write_keyword("CAST(STRFTIME(");
+            g.write("'");
+            g.write(code);
+            g.write("', ");
+            g.gen_expr(value);
+            g.write(") AS ");
+            g.write_keyword("INTEGER");
+            g.write(")");
+        };
+        match field {
+            DateTimeField::Year => strftime(self, "%Y"),
+            DateTimeField::Month => strftime(self, "%m"),
+            DateTimeField::Day => strftime(self, "%d"),
+            DateTimeField::DayOfWeek => strftime(self, "%w"),
+            DateTimeField::DayOfYear => strftime(self, "%j"),
+            DateTimeField::Hour => strftime(self, "%H"),
+            DateTimeField::Minute => strftime(self, "%M"),
+            DateTimeField::Second => strftime(self, "%S"),
+            DateTimeField::Quarter => {
+                self.write_keyword("CAST((CAST(STRFTIME('%m', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 2) / 3 AS ");
+                self.write_keyword("INTEGER");
+                self.write(")");
+            }
+            _ => {
+                // No `STRFTIME` code: week (ISO), epoch, the sub-second units
+                // and the timezone fields. Refuse rather than emit an `EXTRACT`
+                // SQLite cannot parse.
+                self.unsupported.get_or_insert_with(|| {
+                    format!(
+                        "EXTRACT({}) has no exact translation for Sqlite",
+                        Self::datetime_field_name(field)
+                    )
+                });
+                self.write_keyword("EXTRACT(");
+                self.gen_datetime_field(field);
+                self.write(" ");
+                self.write_keyword("FROM ");
+                self.gen_expr(value);
+                self.write(")");
+            }
+        }
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -2621,6 +2686,36 @@ impl Generator {
                             // with no Oracle equivalent (EPOCH, MILLI/MICRO/NANO, bare
                             // TIMEZONE) fall through to a native EXTRACT Oracle rejects — a
                             // fail-safe hard error rather than silently-wrong output.
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(self.dialect, Some(Dialect::Sqlite)) {
+                    self.gen_sqlite_extract(field, expr);
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Mysql)
+                        | Some(Dialect::SingleStore)
+                        | Some(Dialect::Doris)
+                        | Some(Dialect::StarRocks)
+                ) {
+                    // MySQL's `EXTRACT` has no DAYOFWEEK/DAYOFYEAR fields.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write("(DAYOFWEEK(");
+                            self.gen_expr(expr);
+                            self.write(") - 1)");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write("DAYOFYEAR(");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
                             self.write_keyword("EXTRACT(");
                             self.gen_datetime_field(field);
                             self.write(" ");

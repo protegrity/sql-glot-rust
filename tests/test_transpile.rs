@@ -5790,3 +5790,77 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// EXTRACT on SQLite and MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `EXTRACT`; the fields come from `STRFTIME`, whose result is
+/// text, so each is cast to an integer. Quarter has no code and is
+/// `(month + 2) / 3`; `%w` is Sunday-based 0–6 (the numbering `DOW` promises)
+/// and `%j` is the one-based day of year. MySQL has `EXTRACT` but not its
+/// `DAYOFWEEK`/`DAYOFYEAR` fields.
+#[test]
+fn extract_on_sqlite_and_mysql() {
+    for (field, expected) in [
+        ("YEAR", "SELECT CAST(STRFTIME('%Y', ts) AS INTEGER)"),
+        (
+            "QUARTER",
+            "SELECT CAST((CAST(STRFTIME('%m', ts) AS INTEGER) + 2) / 3 AS INTEGER)",
+        ),
+        ("MONTH", "SELECT CAST(STRFTIME('%m', ts) AS INTEGER)"),
+        ("DAY", "SELECT CAST(STRFTIME('%d', ts) AS INTEGER)"),
+        ("DOW", "SELECT CAST(STRFTIME('%w', ts) AS INTEGER)"),
+        ("DOY", "SELECT CAST(STRFTIME('%j', ts) AS INTEGER)"),
+        ("HOUR", "SELECT CAST(STRFTIME('%H', ts) AS INTEGER)"),
+        ("MINUTE", "SELECT CAST(STRFTIME('%M', ts) AS INTEGER)"),
+        ("SECOND", "SELECT CAST(STRFTIME('%S', ts) AS INTEGER)"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT EXTRACT({field} FROM ts)"),
+            expected,
+            Dialect::Ansi,
+            Dialect::Sqlite,
+        );
+    }
+
+    // A typed literal is unwrapped: SQLite's CAST(… AS DATE) is not a date
+    // value, so STRFTIME would not read it as text.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-01-31 12:34:56')",
+        "SELECT CAST(STRFTIME('%Y', '2024-01-31 12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // Week is ISO-8601 and SQLite's STRFTIME has no ISO week; refuse.
+    assert!(matches!(
+        transpile(
+            "SELECT EXTRACT(WEEK FROM ts)",
+            Dialect::Ansi,
+            Dialect::Sqlite
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+
+    // MySQL: the two fields EXTRACT does not have.
+    validate_with_dialect(
+        "SELECT EXTRACT(DOW FROM ts)",
+        "SELECT (DAYOFWEEK(ts) - 1)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(DOY FROM ts)",
+        "SELECT DAYOFYEAR(ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // The units MySQL's EXTRACT does have keep the native form.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+}
