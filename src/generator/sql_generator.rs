@@ -1968,6 +1968,36 @@ impl Generator {
         }
     }
 
+    /// Is a postfix `::` cast safe on this operand?
+    ///
+    /// `::` binds tighter than every operator, so only the operator forms need
+    /// the `CAST(…)` spelling; a column, a literal, a call, a `CASE`, or an
+    /// already-cast expression is a primary and can carry the postfix directly.
+    fn postfix_cast_operand(expr: &Expr) -> bool {
+        !matches!(
+            expr,
+            Expr::BinaryOp { .. }
+                | Expr::UnaryOp { .. }
+                | Expr::IsNull { .. }
+                | Expr::IsBool { .. }
+                | Expr::InList { .. }
+                | Expr::Between { .. }
+                | Expr::Like { .. }
+                | Expr::ILike { .. }
+                | Expr::Exists { .. }
+                // Date arithmetic is rendered as `x + INTERVAL …` on the
+                // PostgreSQL family, so it is a binary expression there even
+                // though the node itself is atomic.
+                | Expr::TypedFunction {
+                    func:
+                        TypedFunction::DateAdd { .. }
+                        | TypedFunction::DateSub { .. }
+                        | TypedFunction::TimestampAdd { .. },
+                    ..
+                }
+        )
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -2527,9 +2557,22 @@ impl Generator {
                     )
                 );
                 if is_postgres {
-                    self.gen_expr(expr);
-                    self.write("::");
-                    self.gen_data_type(data_type);
+                    // `::` binds tighter than every operator, so an operand
+                    // that is one needs the `CAST(…)` spelling: `a + b::DATE`
+                    // casts `b`, not `a + b`. That is also the spelling Python
+                    // sqlglot uses for a date/timestamp arithmetic operand.
+                    if Self::postfix_cast_operand(expr) {
+                        self.gen_expr(expr);
+                        self.write("::");
+                        self.gen_data_type(data_type);
+                    } else {
+                        self.write_keyword("CAST(");
+                        self.gen_expr(expr);
+                        self.write(" ");
+                        self.write_keyword("AS ");
+                        self.gen_data_type(data_type);
+                        self.write(")");
+                    }
                 } else {
                     self.write_keyword("CAST(");
                     self.gen_expr(expr);
@@ -3089,8 +3132,78 @@ impl Generator {
                 format!("TIMESTAMP(DATETIME_{op}(DATETIME({date}), INTERVAL {amount} {part}))")
             }
             BigQuery if timestamp => format!("TIMESTAMP_{op}({date}, INTERVAL {amount} {part})"),
-            Hive | Spark | Databricks if unit == &DateTimeField::Day => {
-                format!("DATE_{op}({date}, {amount})")
+            Hive | Spark | Databricks => {
+                if timestamp {
+                    if target == Hive {
+                        // Hive has `date_add` (whole days) and no interval
+                        // arithmetic, so a timestamp addition has no form that
+                        // keeps the time of day. Refuse rather than emit a
+                        // `date_add` that silently drops it.
+                        self.unsupported.get_or_insert_with(|| {
+                            "timestamp arithmetic has no exact translation for Hive: \
+                             `date_add` returns a date and Hive has no interval arithmetic"
+                                .to_string()
+                        });
+                        format!("DATE_{op}({date}, {amount})")
+                    } else {
+                        // Spark/Databricks: `MAKE_INTERVAL` takes the amount as
+                        // an expression (a literal cannot go inside `INTERVAL
+                        // … DAY` when it is a column) and keeps the timestamp.
+                        let mut args = std::array::from_fn::<String, 7, _>(|_| "0".to_string());
+                        let slot = match unit {
+                            DateTimeField::Year => 0,
+                            DateTimeField::Month | DateTimeField::Quarter => 1,
+                            DateTimeField::Week => 2,
+                            DateTimeField::Day => 3,
+                            DateTimeField::Hour => 4,
+                            DateTimeField::Minute => 5,
+                            DateTimeField::Second => 6,
+                            _ => {
+                                self.unsupported.get_or_insert_with(|| {
+                                    format!(
+                                        "timestamp arithmetic with unit {part} has no exact translation for {target}"
+                                    )
+                                });
+                                3
+                            }
+                        };
+                        let mut value = amount.clone();
+                        if matches!(unit, DateTimeField::Quarter) {
+                            value = format!("({value} * 3)");
+                        }
+                        args[slot] = if subtract {
+                            format!("-({value})")
+                        } else {
+                            value
+                        };
+                        format!(
+                            "{date} {} MAKE_INTERVAL({})",
+                            if subtract { "-" } else { "+" },
+                            args.join(", ")
+                        )
+                    }
+                } else {
+                    // A date operand. `date_add` counts whole days, so weeks
+                    // and the calendar units need their own arithmetic.
+                    match unit {
+                        DateTimeField::Day => format!("DATE_{op}({date}, {amount})"),
+                        DateTimeField::Week => format!("DATE_{op}({date}, ({amount} * 7))"),
+                        DateTimeField::Month | DateTimeField::Quarter | DateTimeField::Year => {
+                            let months = match unit {
+                                DateTimeField::Quarter => format!("({amount} * 3)"),
+                                DateTimeField::Year => format!("({amount} * 12)"),
+                                _ => amount.clone(),
+                            };
+                            let signed = if subtract {
+                                format!("-({months})")
+                            } else {
+                                months
+                            };
+                            format!("ADD_MONTHS({date}, {signed})")
+                        }
+                        _ => format!("DATE_{op}({date}, INTERVAL {amount} {part})"),
+                    }
+                }
             }
             _ if whole_interval => format!("DATE_{op}({date}, {amount})"),
             _ => {
