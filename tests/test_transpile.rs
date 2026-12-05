@@ -5790,3 +5790,205 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A postfix cast needs the `CAST(…)` spelling for a non-primary operand
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// On the PostgreSQL family a cast is written `expr::TYPE`. `::` binds tighter
+/// than every operator, so an operand that is an operator form must go through
+/// `CAST(…)` — otherwise `CAST(a + b AS DATE)` went out as `a + b::DATE`, which
+/// casts `b` and leaves the addition alone, and `CAST(DATE_ADD(d, INTERVAL 3
+/// DAY) AS DATE)` became `d + INTERVAL '3 DAY'::DATE` (PGlite: "cannot cast type
+/// interval to date").
+#[test]
+fn test_postfix_cast_of_non_primary_operand() {
+    // Operator forms use the `CAST(…)` spelling.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(-x AS DATE)",
+        "SELECT CAST(-x AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(x IS NULL AS DATE)",
+        "SELECT CAST(x IS NULL AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // Date arithmetic renders as `x + INTERVAL …` there, so it is one too.
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Redshift,
+    );
+
+    // A primary keeps the postfix spelling, as before.
+    validate_with_dialect(
+        "SELECT CAST(a AS DATE)",
+        "SELECT a::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(COALESCE(a, b) AS DATE)",
+        "SELECT COALESCE(a, b)::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(CAST(a AS TEXT) AS DATE)",
+        "SELECT a::TEXT::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // The other targets already use `CAST(…)` and are unchanged.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date and timestamp arithmetic on the Hive family
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Spark/Hive `date_add` counts whole days and returns a date. A timestamp
+/// addition therefore cannot use it: `DATE_ADD(ts, 3)` silently drops the time,
+/// and `DATE_ADD(ts, INTERVAL 4 HOUR)` is not Hive at all. A date operand keeps
+/// `date_add` for days and needs `add_months` for calendar units; a timestamp
+/// operand on Spark/Databricks goes through `MAKE_INTERVAL`, which also accepts
+/// an expression amount, and Hive refuses because it has no form that keeps the
+/// time of day.
+#[test]
+fn hive_family_date_and_timestamp_arithmetic() {
+    // Spark/Databricks: timestamp addition keeps the timestamp and accepts a
+    // column amount.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 3, 0, 0, 0)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 0, 4, 0, 0)",
+        Dialect::Mysql,
+        Dialect::Databricks,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(MONTH, 1, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, 1, 0, 0, 0, 0, 0)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(QUARTER, 2, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, (2 * 3), 0, 0, 0, 0, 0)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(WEEK, 1, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, 0, 1, 0, 0, 0, 0)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(SECOND, 30, ts)",
+        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 0, 0, 0, 30)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+
+    // Hive has no timestamp form that keeps the time: refuse instead of
+    // dropping it.
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPADD(DAY, 3, ts)",
+            Dialect::Mysql,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+
+    // A date operand keeps the date type: `date_add` for days, `add_months`
+    // for the calendar units, with weeks counted as seven days.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, 1)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, 1)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 YEAR)",
+        "SELECT ADD_MONTHS(d, (1 * 12))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 QUARTER)",
+        "SELECT ADD_MONTHS(d, (1 * 3))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 WEEK)",
+        "SELECT DATE_ADD(d, (1 * 7))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, -(1))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE_SUB(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+}
