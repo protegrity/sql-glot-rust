@@ -6965,6 +6965,17 @@ impl Parser {
     // Expression parsing (precedence climbing)
     // ══════════════════════════════════════════════════════════════
 
+    pub(super) fn parse_complete_expression(&mut self) -> Result<Expr> {
+        let expression = self.parse_expr()?;
+        self.expect(TokenType::Eof)?;
+        if self.unmodeled_syntax != 0 {
+            return Err(SqlglotError::ParserError {
+                message: "Expression contains unrepresented syntax".into(),
+            });
+        }
+        Ok(expression)
+    }
+
     fn parse_expr(&mut self) -> Result<Expr> {
         // DuckDB lambda: `lambda x: body` or `lambda x, y: body`. Lower to a
         // `Function("lambda", [name(s), body])` placeholder so the call parses.
@@ -7741,6 +7752,7 @@ impl Parser {
                             | TokenType::Semicolon
                     )
                 {
+                    self.unmodeled_syntax += 1;
                     continue;
                 }
                 let right = self.parse_multiplication()?;

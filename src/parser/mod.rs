@@ -3,7 +3,7 @@ mod sql_parser;
 
 pub use sql_parser::Parser;
 
-use crate::ast::{DataType, Statement};
+use crate::ast::{DataType, Expr, Statement};
 use crate::dialects::{Dialect, is_tsql_family};
 use crate::errors::Result;
 
@@ -17,6 +17,28 @@ pub fn parse(sql: &str, dialect: Dialect) -> Result<Statement> {
     let mut parser =
         Parser::new_with_bracket_identifiers(sql, is_tsql_family(dialect))?.with_dialect(dialect);
     parser.parse_statement()
+}
+
+/// Parse a standalone SQL expression, such as a computed-column formula.
+/// Uses the selected dialect's expression grammar and requires end of input.
+///
+/// # Errors
+///
+/// Returns an error on invalid expressions or trailing tokens, including
+/// projection aliases, additional columns, and statement terminators.
+///
+/// # Examples
+///
+/// ```
+/// use sqlglot_rust::{Dialect, parse_expression};
+/// let formula = parse_expression("[price] * [quantity]", Dialect::Tsql)?;
+/// assert!(parse_expression("price, quantity", Dialect::Ansi).is_err());
+/// # Ok::<(), sqlglot_rust::SqlglotError>(())
+/// ```
+pub fn parse_expression(sql: &str, dialect: Dialect) -> Result<Expr> {
+    Parser::new_with_bracket_identifiers(sql, is_tsql_family(dialect))?
+        .with_dialect(dialect)
+        .parse_complete_expression()
 }
 
 /// Parse a standalone SQL data type using the same grammar as casts and
