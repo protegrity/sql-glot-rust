@@ -785,7 +785,26 @@ impl Generator {
             JoinType::Inner => "INNER JOIN",
             JoinType::Left => "LEFT JOIN",
             JoinType::Right => "RIGHT JOIN",
-            JoinType::Full => "FULL JOIN",
+            JoinType::Full => {
+                // MySQL has no FULL OUTER JOIN, and the emulation needs a
+                // column to test for the anti-join side, which the statement
+                // alone does not determine. Refuse instead of writing a join
+                // MySQL cannot parse.
+                if matches!(
+                    self.dialect,
+                    Some(Dialect::Mysql)
+                        | Some(Dialect::SingleStore)
+                        | Some(Dialect::Doris)
+                        | Some(Dialect::StarRocks)
+                ) {
+                    self.unsupported.get_or_insert_with(|| {
+                        "FULL OUTER JOIN has no exact translation for MySQL; emulate it \
+                         with a LEFT JOIN and an anti-RIGHT JOIN on a NOT NULL column"
+                            .to_string()
+                    });
+                }
+                "FULL JOIN"
+            }
             JoinType::Cross => "CROSS JOIN",
             JoinType::Natural => "NATURAL JOIN",
             JoinType::Lateral => "LATERAL JOIN",
@@ -824,25 +843,67 @@ impl Generator {
         }
     }
 
+    /// Write one ORDER BY item.
+    ///
+    /// MySQL and T-SQL have no `NULLS FIRST`/`NULLS LAST` clause; they sort
+    /// NULLs as the smallest value. A leading `CASE` key puts them where the
+    /// clause asks before the expression itself is sorted.
+    fn gen_order_by_item(&mut self, item: &OrderByItem) {
+        let target = self.dialect.unwrap_or(Dialect::Ansi);
+        let needs_case = item.nulls_first.is_some()
+            && matches!(
+                target,
+                Dialect::Mysql
+                    | Dialect::SingleStore
+                    | Dialect::Doris
+                    | Dialect::StarRocks
+                    | Dialect::Tsql
+                    | Dialect::Fabric
+            );
+        if needs_case {
+            let null_key = if item.nulls_first == Some(true) {
+                "0"
+            } else {
+                "1"
+            };
+            let value_key = if item.nulls_first == Some(true) {
+                "1"
+            } else {
+                "0"
+            };
+            self.write_keyword("CASE WHEN ");
+            self.gen_expr(&item.expr);
+            self.write(" ");
+            self.write_keyword("IS NULL THEN ");
+            self.write(null_key);
+            self.write(" ");
+            self.write_keyword("ELSE ");
+            self.write(value_key);
+            self.write(" END, ");
+        }
+        self.gen_expr(&item.expr);
+        if !item.ascending {
+            self.write(" ");
+            self.write_keyword("DESC");
+        }
+        let nulls_keyword = if needs_case {
+            None
+        } else {
+            item.nulls_first
+                .map(|first| if first { "NULLS FIRST" } else { "NULLS LAST" })
+        };
+        if let Some(keyword) = nulls_keyword {
+            self.write(" ");
+            self.write_keyword(keyword);
+        }
+    }
+
     fn gen_order_by_items_inline(&mut self, items: &[OrderByItem]) {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.write(", ");
             }
-            self.gen_expr(&item.expr);
-            if !item.ascending {
-                self.write(" ");
-                self.write_keyword("DESC");
-            }
-            if let Some(nulls_first) = item.nulls_first {
-                if nulls_first {
-                    self.write(" ");
-                    self.write_keyword("NULLS FIRST");
-                } else {
-                    self.write(" ");
-                    self.write_keyword("NULLS LAST");
-                }
-            }
+            self.gen_order_by_item(item);
         }
     }
 
@@ -862,20 +923,7 @@ impl Generator {
             if i > 0 {
                 self.write(", ");
             }
-            self.gen_expr(&item.expr);
-            if !item.ascending {
-                self.write(" ");
-                self.write_keyword("DESC");
-            }
-            if let Some(nulls_first) = item.nulls_first {
-                if nulls_first {
-                    self.write(" ");
-                    self.write_keyword("NULLS FIRST");
-                } else {
-                    self.write(" ");
-                    self.write_keyword("NULLS LAST");
-                }
-            }
+            self.gen_order_by_item(item);
         }
         if self.pretty {
             self.indent_down();
@@ -2825,20 +2873,7 @@ impl Generator {
                 if i > 0 {
                     self.write(", ");
                 }
-                self.gen_expr(&item.expr);
-                if !item.ascending {
-                    self.write(" ");
-                    self.write_keyword("DESC");
-                }
-                if let Some(nulls_first) = item.nulls_first {
-                    if nulls_first {
-                        self.write(" ");
-                        self.write_keyword("NULLS FIRST");
-                    } else {
-                        self.write(" ");
-                        self.write_keyword("NULLS LAST");
-                    }
-                }
+                self.gen_order_by_item(item);
             }
         }
         if let Some(frame) = &spec.frame {

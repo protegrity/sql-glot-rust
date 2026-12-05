@@ -5790,3 +5790,96 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NULLS FIRST/LAST on targets without the clause, and FULL OUTER JOIN on MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// MySQL and T-SQL have no `NULLS FIRST`/`NULLS LAST` clause and sort NULLs as
+/// the smallest value, so both received SQL they reject. A leading `CASE` key
+/// puts the NULLs where the clause asks; the window `ORDER BY` uses the same
+/// spelling.
+#[test]
+fn order_nulls_first_last_emulation() {
+    for (target, expected) in [
+        (
+            Dialect::Mysql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Tsql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Fabric,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+    ] {
+        validate_with_dialect(
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 0 ELSE 1 END, a",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a DESC NULLS LAST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a DESC",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT ROW_NUMBER() OVER (ORDER BY a NULLS LAST) FROM t",
+        "SELECT ROW_NUMBER() OVER (ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a) FROM t",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+
+    // Targets with the clause are unchanged.
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a NULLS LAST",
+        "SELECT a FROM t ORDER BY a NULLS LAST",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT a FROM t ORDER BY a NULLS FIRST",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+/// MySQL has no FULL OUTER JOIN. The emulation needs a NOT NULL column to test
+/// the anti-join side, which the statement alone does not determine, so checked
+/// transpilation refuses instead of writing a join MySQL cannot parse.
+#[test]
+fn full_outer_join_refused_on_mysql() {
+    assert!(matches!(
+        transpile(
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            Dialect::Ansi,
+            Dialect::Mysql
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+    // Targets that have the join keep it.
+    validate_with_dialect(
+        "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+        "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+        "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+}
