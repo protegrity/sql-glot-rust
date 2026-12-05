@@ -2404,7 +2404,7 @@ fn test_time_format_mysql_to_bigquery() {
     // MySQL to BigQuery (BigQuery uses strftime-like format)
     validate_with_dialect(
         "SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s')",
-        "SELECT FORMAT_TIMESTAMP(created_at, '%Y-%m-%d %H:%M:%S')",
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', created_at)",
         Dialect::Mysql,
         Dialect::BigQuery,
     );
@@ -5789,4 +5789,192 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
             Dialect::Sqlite,
         );
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date formatting, parsing and truncation per target
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DATE_FORMAT` and `STR_TO_DATE` were passed to SQLite and DuckDB with
+/// PostgreSQL spellings (`TO_CHAR`, `TO_TIMESTAMP`), which neither has; BigQuery
+/// takes the format first. `DATE_TRUNC` was passed to MySQL and SQLite, which
+/// have no such function, and BigQuery takes the part as an unquoted second
+/// argument.
+#[test]
+fn date_format_and_parse_per_target() {
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRFTIME('%Y-%m-%d %H:%M:%S', ts)",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRFTIME(ts, '%Y-%m-%d %H:%M:%S')",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', ts)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT TO_CHAR(ts, 'YYYY-MM-DD HH24:MI:SS')",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRPTIME('2024-01-31 10:20:30', '%Y-%m-%d %H:%M:%S')",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', '2024-01-31 10:20:30')",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT DATE_PARSE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+
+    // Neither SQLite nor T-SQL has a format-driven parser.
+    for target in [Dialect::Sqlite, Dialect::Tsql] {
+        assert!(matches!(
+            transpile(
+                "SELECT STR_TO_DATE('2024-01-31', '%Y-%m-%d')",
+                Dialect::Mysql,
+                target
+            ),
+            Err(SqlglotError::UnsupportedDialectFeature(_))
+        ));
+    }
+}
+
+#[test]
+fn date_trunc_per_target() {
+    // MySQL has no DATE_TRUNC: calendar rewrites for the date units, formatting
+    // for the time units.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT CAST(DATE_FORMAT(d, '%Y-%m-01') AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('quarter', d)",
+        "SELECT CAST(DATE_ADD(MAKEDATE(YEAR(d), 1), INTERVAL (QUARTER(d) - 1) * 3 MONTH) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT CAST(DATE_SUB(DATE(d), INTERVAL WEEKDAY(d) DAY) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT CAST(DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS DATETIME)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+
+    // SQLite assembles the result from DATE/DATETIME modifiers.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE(d, 'start of month')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('quarter', d)",
+        "SELECT DATE(d, 'start of month', '-' || ((CAST(STRFTIME('%m', d) AS INTEGER) - 1) % 3) || ' months')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATE(d, 'start of day', '-' || ((CAST(STRFTIME('%w', d) AS INTEGER) + 6) % 7) || ' days')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT STRFTIME('%Y-%m-%d %H:00:00', ts)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // BigQuery: the part is an unquoted second argument, ISO week is ISOWEEK,
+    // and a time of day needs TIMESTAMP_TRUNC.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE_TRUNC(d, MONTH)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATE_TRUNC(d, ISOWEEK)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT TIMESTAMP_TRUNC(ts, HOUR)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', CAST(ts AS TIMESTAMP))",
+        "SELECT TIMESTAMP_TRUNC(CAST(ts AS TIMESTAMP), MONTH)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+
+    // Targets that already had a native form are untouched.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE_TRUNC('MONTH', d)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATETRUNC(MONTH, d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    // A week is ISO-8601 here, and plain T-SQL `week` is not.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATETRUNC(ISO_WEEK, d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+
+    // Hive has no DATE_TRUNC (its `trunc` takes a date only and no timestamp).
+    assert!(matches!(
+        transpile(
+            "SELECT DATE_TRUNC('month', d)",
+            Dialect::Ansi,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
 }
