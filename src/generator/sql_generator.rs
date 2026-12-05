@@ -3089,8 +3089,78 @@ impl Generator {
                 format!("TIMESTAMP(DATETIME_{op}(DATETIME({date}), INTERVAL {amount} {part}))")
             }
             BigQuery if timestamp => format!("TIMESTAMP_{op}({date}, INTERVAL {amount} {part})"),
-            Hive | Spark | Databricks if unit == &DateTimeField::Day => {
-                format!("DATE_{op}({date}, {amount})")
+            Hive | Spark | Databricks => {
+                if timestamp {
+                    if target == Hive {
+                        // Hive has `date_add` (whole days) and no interval
+                        // arithmetic, so a timestamp addition has no form that
+                        // keeps the time of day. Refuse rather than emit a
+                        // `date_add` that silently drops it.
+                        self.unsupported.get_or_insert_with(|| {
+                            "timestamp arithmetic has no exact translation for Hive: \
+                             `date_add` returns a date and Hive has no interval arithmetic"
+                                .to_string()
+                        });
+                        format!("DATE_{op}({date}, {amount})")
+                    } else {
+                        // Spark/Databricks: `MAKE_INTERVAL` takes the amount as
+                        // an expression (a literal cannot go inside `INTERVAL
+                        // … DAY` when it is a column) and keeps the timestamp.
+                        let mut args = std::array::from_fn::<String, 7, _>(|_| "0".to_string());
+                        let slot = match unit {
+                            DateTimeField::Year => 0,
+                            DateTimeField::Month | DateTimeField::Quarter => 1,
+                            DateTimeField::Week => 2,
+                            DateTimeField::Day => 3,
+                            DateTimeField::Hour => 4,
+                            DateTimeField::Minute => 5,
+                            DateTimeField::Second => 6,
+                            _ => {
+                                self.unsupported.get_or_insert_with(|| {
+                                    format!(
+                                        "timestamp arithmetic with unit {part} has no exact translation for {target}"
+                                    )
+                                });
+                                3
+                            }
+                        };
+                        let mut value = amount.clone();
+                        if matches!(unit, DateTimeField::Quarter) {
+                            value = format!("({value} * 3)");
+                        }
+                        args[slot] = if subtract {
+                            format!("-({value})")
+                        } else {
+                            value
+                        };
+                        format!(
+                            "{date} {} MAKE_INTERVAL({})",
+                            if subtract { "-" } else { "+" },
+                            args.join(", ")
+                        )
+                    }
+                } else {
+                    // A date operand. `date_add` counts whole days, so weeks
+                    // and the calendar units need their own arithmetic.
+                    match unit {
+                        DateTimeField::Day => format!("DATE_{op}({date}, {amount})"),
+                        DateTimeField::Week => format!("DATE_{op}({date}, ({amount} * 7))"),
+                        DateTimeField::Month | DateTimeField::Quarter | DateTimeField::Year => {
+                            let months = match unit {
+                                DateTimeField::Quarter => format!("({amount} * 3)"),
+                                DateTimeField::Year => format!("({amount} * 12)"),
+                                _ => amount.clone(),
+                            };
+                            let signed = if subtract {
+                                format!("-({months})")
+                            } else {
+                                months
+                            };
+                            format!("ADD_MONTHS({date}, {signed})")
+                        }
+                        _ => format!("DATE_{op}({date}, INTERVAL {amount} {part})"),
+                    }
+                }
             }
             _ if whole_interval => format!("DATE_{op}({date}, {amount})"),
             _ => {
