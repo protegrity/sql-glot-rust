@@ -2,6 +2,19 @@ use crate::ast::*;
 use crate::dialects::Dialect;
 use crate::precedence::binary_precedence;
 
+/// A `DATE_ADD`/`DATE_SUB`/`TIMESTAMPADD` node, split for generation.
+#[derive(Clone, Copy)]
+struct DateArithmetic<'a> {
+    expr: &'a Expr,
+    interval: &'a Expr,
+    unit: &'a DateTimeField,
+    subtract: bool,
+    /// `TIMESTAMPADD`: the result keeps the time of day.
+    timestamp_add: bool,
+    /// The unit-less Hive-family `date_add(start, days)`, which returns a date.
+    whole_days: bool,
+}
+
 /// SQL code generator that converts an AST into a SQL string.
 ///
 /// Supports all statement and expression types defined in the AST,
@@ -1968,34 +1981,55 @@ impl Generator {
         }
     }
 
-    /// Is a postfix `::` cast safe on this operand?
+    /// Is the operand a primary — a term that no neighbouring operator can split?
     ///
-    /// `::` binds tighter than every operator, so only the operator forms need
-    /// the `CAST(…)` spelling; a column, a literal, a call, a `CASE`, or an
-    /// already-cast expression is a primary and can carry the postfix directly.
-    fn postfix_cast_operand(expr: &Expr) -> bool {
-        !matches!(
-            expr,
-            Expr::BinaryOp { .. }
-                | Expr::UnaryOp { .. }
-                | Expr::IsNull { .. }
-                | Expr::IsBool { .. }
-                | Expr::InList { .. }
-                | Expr::Between { .. }
-                | Expr::Like { .. }
-                | Expr::ILike { .. }
-                | Expr::Exists { .. }
-                // Date arithmetic is rendered as `x + INTERVAL …` on the
-                // PostgreSQL family, so it is a binary expression there even
-                // though the node itself is atomic.
-                | Expr::TypedFunction {
-                    func:
-                        TypedFunction::DateAdd { .. }
-                        | TypedFunction::DateSub { .. }
-                        | TypedFunction::TimestampAdd { .. },
-                    ..
-                }
+    /// `::` binds tighter than every operator, so a postfix cast is only safe on
+    /// a primary, and a primary amount can be multiplied without parentheses.
+    /// This is an allowlist: anything not known to render as a self-delimited
+    /// term (an operator, `AT TIME ZONE`, `COLLATE`, JSON access, …) is not one.
+    fn is_primary(expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => !n.starts_with('-'),
+            Expr::Column { .. }
+            | Expr::StringLiteral(_)
+            | Expr::NationalStringLiteral(_)
+            | Expr::Boolean(_)
+            | Expr::Null
+            | Expr::Parameter(_)
+            | Expr::Function { .. }
+            | Expr::Case { .. }
+            | Expr::Nested(_)
+            | Expr::Subquery(_)
+            | Expr::Cast { .. }
+            | Expr::TryCast { .. }
+            | Expr::Extract { .. }
+            | Expr::Coalesce(_)
+            | Expr::NullIf { .. }
+            | Expr::ArrayLiteral(_)
+            | Expr::ArrayIndex { .. } => true,
+            // Date arithmetic is rendered as `x + INTERVAL …` on some targets,
+            // so it is an operator form even though the node itself is atomic.
+            Expr::TypedFunction { func, .. } => !Self::is_date_arithmetic(func),
+            _ => false,
+        }
+    }
+
+    fn is_date_arithmetic(func: &TypedFunction) -> bool {
+        matches!(
+            func,
+            TypedFunction::DateAdd { .. }
+                | TypedFunction::DateSub { .. }
+                | TypedFunction::TimestampAdd { .. }
         )
+    }
+
+    /// `amount * factor`, parenthesizing the amount unless it is a primary.
+    fn scaled_amount(interval: &Expr, amount: &str, factor: u32) -> String {
+        if Self::is_primary(interval) {
+            format!("{amount} * {factor}")
+        } else {
+            format!("({amount}) * {factor}")
+        }
     }
 
     /// `POSITION` and `STRPOS` for the target.
@@ -2291,6 +2325,20 @@ impl Generator {
                 ) {
                     (Some(parent), Some(child)) => child < parent || (right && child == parent),
                     _ => true,
+                }
+            }
+            (_, Expr::TypedFunction { func, .. }) if self.infix_date_arithmetic(func) => {
+                match parent {
+                    BinaryOperator::Plus | BinaryOperator::Minus => right,
+                    BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::BitwiseAnd
+                    | BinaryOperator::BitwiseOr
+                    | BinaryOperator::BitwiseXor
+                    | BinaryOperator::ShiftLeft
+                    | BinaryOperator::ShiftRight => true,
+                    _ => false,
                 }
             }
             _ => false,
@@ -2757,7 +2805,7 @@ impl Generator {
                     // that is one needs the `CAST(…)` spelling: `a + b::DATE`
                     // casts `b`, not `a + b`. That is also the spelling Python
                     // sqlglot uses for a date/timestamp arithmetic operand.
-                    if Self::postfix_cast_operand(expr) {
+                    if Self::is_primary(expr) {
                         self.gen_expr(expr);
                         self.write("::");
                         self.gen_data_type(data_type);
@@ -3344,15 +3392,110 @@ impl Generator {
         self.gen_expr(&Expr::StringLiteral(format!(" {part}")));
     }
 
-    fn gen_date_arithmetic(
-        &mut self,
-        expr: &Expr,
-        interval: &Expr,
-        unit: &DateTimeField,
-        subtract: bool,
-        timestamp_add: bool,
-    ) {
+    /// Split a date-arithmetic node into what the generators need.
+    fn date_arithmetic_parts(func: &TypedFunction) -> Option<DateArithmetic<'_>> {
+        const DAY: DateTimeField = DateTimeField::Day;
+        match func {
+            TypedFunction::DateAdd {
+                expr,
+                interval,
+                unit,
+            }
+            | TypedFunction::DateSub {
+                expr,
+                interval,
+                unit,
+            } => Some(DateArithmetic {
+                expr,
+                interval,
+                unit: unit.as_ref().unwrap_or(&DAY),
+                subtract: matches!(func, TypedFunction::DateSub { .. }),
+                timestamp_add: false,
+                // The Hive-family `date_add(start, days)`: no unit and a bare
+                // amount. It counts whole days and returns a date whatever the
+                // operand's type, so the result must stay a date.
+                whole_days: unit.is_none() && !matches!(interval.as_ref(), Expr::Interval { .. }),
+            }),
+            TypedFunction::TimestampAdd {
+                expr,
+                interval,
+                unit,
+            } => Some(DateArithmetic {
+                expr,
+                interval,
+                unit,
+                subtract: false,
+                timestamp_add: true,
+                whole_days: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Does the arithmetic keep a time of day (rather than produce a date)?
+    fn timestamp_arithmetic(d: &DateArithmetic<'_>) -> bool {
+        d.timestamp_add
+            || matches!(
+                d.unit,
+                DateTimeField::Hour
+                    | DateTimeField::Minute
+                    | DateTimeField::Second
+                    | DateTimeField::Millisecond
+                    | DateTimeField::Microsecond
+                    | DateTimeField::Nanosecond
+            )
+            || matches!(
+                d.expr,
+                Expr::Cast {
+                    data_type: DataType::Timestamp { .. } | DataType::DateTime,
+                    ..
+                } | Expr::TypedFunction {
+                    func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
+                    ..
+                }
+            )
+            || matches!(d.expr, Expr::TypedFunction { func, .. }
+                if Self::date_arithmetic_parts(func).is_some_and(|inner| !inner.whole_days && Self::timestamp_arithmetic(&inner)))
+    }
+
+    /// Hive writes date arithmetic as `x ± INTERVAL …` unless it is whole-day
+    /// arithmetic on a date, which keeps `date_add`/`date_sub`.
+    fn hive_interval_arithmetic(d: &DateArithmetic<'_>) -> bool {
+        !d.whole_days
+            && !matches!(d.interval, Expr::Interval { .. })
+            && (Self::timestamp_arithmetic(d)
+                || !matches!(d.unit, DateTimeField::Day | DateTimeField::Week))
+    }
+
+    /// Is this date arithmetic rendered as an infix `x ± INTERVAL …` for the
+    /// target, so that a surrounding operator could regroup it?
+    fn infix_date_arithmetic(&self, func: &TypedFunction) -> bool {
+        let Some(d) = Self::date_arithmetic_parts(func) else {
+            return false;
+        };
+        match self.dialect {
+            Some(
+                Dialect::Postgres
+                | Dialect::DuckDb
+                | Dialect::Redshift
+                | Dialect::Materialize
+                | Dialect::RisingWave,
+            ) => true,
+            Some(Dialect::Hive) => Self::hive_interval_arithmetic(&d),
+            _ => false,
+        }
+    }
+
+    fn gen_date_arithmetic(&mut self, d: DateArithmetic<'_>) {
         use Dialect::*;
+        let DateArithmetic {
+            expr,
+            interval,
+            unit,
+            subtract,
+            timestamp_add,
+            whole_days,
+        } = d;
         let target = self.dialect.unwrap_or(Ansi);
         if matches!(
             target,
@@ -3369,27 +3512,7 @@ impl Generator {
                 "Date arithmetic with an interval without a single amount and unit has no exact translation for {target}"
             ));
         }
-        let subday = matches!(
-            unit,
-            DateTimeField::Hour
-                | DateTimeField::Minute
-                | DateTimeField::Second
-                | DateTimeField::Millisecond
-                | DateTimeField::Microsecond
-                | DateTimeField::Nanosecond
-        );
-        let timestamp = timestamp_add
-            || subday
-            || matches!(
-                expr,
-                Expr::Cast {
-                    data_type: DataType::Timestamp { .. } | DataType::DateTime,
-                    ..
-                } | Expr::TypedFunction {
-                    func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
-                    ..
-                }
-            );
+        let timestamp = Self::timestamp_arithmetic(&d);
 
         if target == Sqlite {
             self.write_keyword(if timestamp { "DATETIME(" } else { "DATE(" });
@@ -3440,78 +3563,107 @@ impl Generator {
                 format!("TIMESTAMP(DATETIME_{op}(DATETIME({date}), INTERVAL {amount} {part}))")
             }
             BigQuery if timestamp => format!("TIMESTAMP_{op}({date}, INTERVAL {amount} {part})"),
-            Hive | Spark | Databricks => {
-                if timestamp {
-                    if target == Hive {
-                        // Hive has `date_add` (whole days) and no interval
-                        // arithmetic, so a timestamp addition has no form that
-                        // keeps the time of day. Refuse rather than emit a
-                        // `date_add` that silently drops it.
+            // `date_add(start, days)` returns a date whatever the operand.
+            Hive | Spark | Databricks if whole_days => format!("DATE_{op}({date}, {amount})"),
+            // Hive interval arithmetic keeps a timestamp's time of day, keeps a
+            // date a date for the year-month units, and clamps the day of month
+            // as MySQL does (`add_months` would move a month end to a month end
+            // and return a string).
+            Hive if !whole_interval && Self::hive_interval_arithmetic(&d) => {
+                let (scale, hive_part) = match unit {
+                    DateTimeField::Year => (1, "YEAR"),
+                    DateTimeField::Quarter => (3, "MONTH"),
+                    DateTimeField::Month => (1, "MONTH"),
+                    DateTimeField::Week => (7, "DAY"),
+                    DateTimeField::Day => (1, "DAY"),
+                    DateTimeField::Hour => (1, "HOUR"),
+                    DateTimeField::Minute => (1, "MINUTE"),
+                    DateTimeField::Second => (1, "SECOND"),
+                    _ => {
                         self.unsupported.get_or_insert_with(|| {
-                            "timestamp arithmetic has no exact translation for Hive: \
-                             `date_add` returns a date and Hive has no interval arithmetic"
-                                .to_string()
+                            format!(
+                                "date arithmetic with unit {part} has no exact translation for Hive"
+                            )
                         });
-                        format!("DATE_{op}({date}, {amount})")
-                    } else {
-                        // Spark/Databricks: `MAKE_INTERVAL` takes the amount as
-                        // an expression (a literal cannot go inside `INTERVAL
-                        // … DAY` when it is a column) and keeps the timestamp.
-                        let mut args = std::array::from_fn::<String, 7, _>(|_| "0".to_string());
-                        let slot = match unit {
-                            DateTimeField::Year => 0,
-                            DateTimeField::Month | DateTimeField::Quarter => 1,
-                            DateTimeField::Week => 2,
-                            DateTimeField::Day => 3,
-                            DateTimeField::Hour => 4,
-                            DateTimeField::Minute => 5,
-                            DateTimeField::Second => 6,
-                            _ => {
-                                self.unsupported.get_or_insert_with(|| {
-                                    format!(
-                                        "timestamp arithmetic with unit {part} has no exact translation for {target}"
-                                    )
-                                });
-                                3
-                            }
-                        };
-                        let mut value = amount.clone();
-                        if matches!(unit, DateTimeField::Quarter) {
-                            value = format!("({value} * 3)");
-                        }
-                        args[slot] = if subtract {
-                            format!("-({value})")
-                        } else {
-                            value
-                        };
-                        format!(
-                            "{date} {} MAKE_INTERVAL({})",
-                            if subtract { "-" } else { "+" },
-                            args.join(", ")
-                        )
+                        (1, part)
                     }
+                };
+                let length = match interval {
+                    Expr::Number(n) if scale == 1 && n.bytes().all(|b| b.is_ascii_digit()) => {
+                        format!("'{n}'")
+                    }
+                    _ if scale == 1 => format!("({amount})"),
+                    _ => format!("({})", Self::scaled_amount(interval, &amount, scale)),
+                };
+                let sign = if subtract { "-" } else { "+" };
+                format!("{date} {sign} INTERVAL {length} {hive_part}")
+            }
+            // Whole days on a date: `date_add` counts days and returns a date.
+            Hive | Spark | Databricks
+                if !whole_interval
+                    && !timestamp
+                    && matches!(unit, DateTimeField::Day | DateTimeField::Week) =>
+            {
+                if unit == &DateTimeField::Week {
+                    let days = Self::scaled_amount(interval, &amount, 7);
+                    format!("DATE_{op}({date}, ({days}))")
                 } else {
-                    // A date operand. `date_add` counts whole days, so weeks
-                    // and the calendar units need their own arithmetic.
-                    match unit {
-                        DateTimeField::Day => format!("DATE_{op}({date}, {amount})"),
-                        DateTimeField::Week => format!("DATE_{op}({date}, ({amount} * 7))"),
-                        DateTimeField::Month | DateTimeField::Quarter | DateTimeField::Year => {
-                            let months = match unit {
-                                DateTimeField::Quarter => format!("({amount} * 3)"),
-                                DateTimeField::Year => format!("({amount} * 12)"),
-                                _ => amount.clone(),
-                            };
-                            let signed = if subtract {
-                                format!("-({months})")
-                            } else {
-                                months
-                            };
-                            format!("ADD_MONTHS({date}, {signed})")
-                        }
-                        _ => format!("DATE_{op}({date}, INTERVAL {amount} {part})"),
-                    }
+                    format!("DATE_{op}({date}, {amount})")
                 }
+            }
+            // Spark 3's `add_months` returns a date and clamps the day of month
+            // as MySQL does.
+            Spark | Databricks
+                if !whole_interval
+                    && !timestamp
+                    && matches!(
+                        unit,
+                        DateTimeField::Month | DateTimeField::Quarter | DateTimeField::Year
+                    ) =>
+            {
+                let months = match unit {
+                    DateTimeField::Month if subtract => format!("-({amount})"),
+                    DateTimeField::Month => amount.clone(),
+                    _ => {
+                        let factor = if unit == &DateTimeField::Quarter {
+                            3
+                        } else {
+                            12
+                        };
+                        let months =
+                            format!("({})", Self::scaled_amount(interval, &amount, factor));
+                        if subtract {
+                            format!("-{months}")
+                        } else {
+                            months
+                        }
+                    }
+                };
+                format!("ADD_MONTHS({date}, {months})")
+            }
+            // `timestampadd` keeps the time of day, takes an expression amount
+            // and clamps the day of month as MySQL does.
+            Spark | Databricks if !whole_interval => {
+                if !matches!(
+                    unit,
+                    DateTimeField::Year
+                        | DateTimeField::Quarter
+                        | DateTimeField::Month
+                        | DateTimeField::Week
+                        | DateTimeField::Day
+                        | DateTimeField::Hour
+                        | DateTimeField::Minute
+                        | DateTimeField::Second
+                        | DateTimeField::Millisecond
+                        | DateTimeField::Microsecond
+                ) {
+                    self.unsupported.get_or_insert_with(|| {
+                        format!(
+                            "date arithmetic with unit {part} has no exact translation for {target}"
+                        )
+                    });
+                }
+                format!("TIMESTAMPADD({part}, {}, {date})", signed_amount())
             }
             _ if whole_interval => format!("DATE_{op}({date}, {amount})"),
             _ => {
@@ -3569,27 +3721,13 @@ impl Generator {
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
-            TypedFunction::DateAdd {
-                expr,
-                interval,
-                unit,
+            TypedFunction::DateAdd { .. }
+            | TypedFunction::DateSub { .. }
+            | TypedFunction::TimestampAdd { .. } => {
+                if let Some(d) = Self::date_arithmetic_parts(func) {
+                    self.gen_date_arithmetic(d);
+                }
             }
-            | TypedFunction::DateSub {
-                expr,
-                interval,
-                unit,
-            } => self.gen_date_arithmetic(
-                expr,
-                interval,
-                unit.as_ref().unwrap_or(&DateTimeField::Day),
-                matches!(func, TypedFunction::DateSub { .. }),
-                false,
-            ),
-            TypedFunction::TimestampAdd {
-                expr,
-                interval,
-                unit,
-            } => self.gen_date_arithmetic(expr, interval, unit, false, true),
             TypedFunction::DateDiff { start, end, unit } => {
                 self.gen_date_diff(
                     start,

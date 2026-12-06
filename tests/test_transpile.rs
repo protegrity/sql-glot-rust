@@ -6140,6 +6140,20 @@ fn test_postfix_cast_of_non_primary_operand() {
         Dialect::Postgres,
     );
 
+    // Non-arithmetic operators bind looser than `::` too.
+    validate_with_dialect(
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INTEGER)",
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INT)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+
     // The other targets already use `CAST(…)` and are unchanged.
     validate_with_dialect(
         "SELECT CAST(a + b AS DATE)",
@@ -6153,67 +6167,69 @@ fn test_postfix_cast_of_non_primary_operand() {
 // Date and timestamp arithmetic on the Hive family
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// Spark/Hive `date_add` counts whole days and returns a date. A timestamp
-/// addition therefore cannot use it: `DATE_ADD(ts, 3)` silently drops the time,
-/// and `DATE_ADD(ts, INTERVAL 4 HOUR)` is not Hive at all. A date operand keeps
-/// `date_add` for days and needs `add_months` for calendar units; a timestamp
-/// operand on Spark/Databricks goes through `MAKE_INTERVAL`, which also accepts
-/// an expression amount, and Hive refuses because it has no form that keeps the
-/// time of day.
+/// Spark/Hive `date_add(start, days)` counts whole days and returns a date, so
+/// it cannot carry a timestamp addition: `DATE_ADD(ts, 3)` drops the time, and
+/// `DATE_ADD(ts, INTERVAL 4 HOUR)` is not Hive at all.
+///
+/// - Spark/Databricks use `timestampadd` for a timestamp: it keeps the time of
+///   day, takes an expression amount, and clamps the day of month like MySQL.
+///   A date keeps `date_add` for days and uses `add_months` (which clamps since
+///   Spark 3) for the calendar units.
+/// - Hive uses interval arithmetic, which keeps a timestamp a timestamp, keeps a
+///   date a date for the year-month units, and clamps like MySQL; its
+///   `add_months` would move a month end to a month end and return a string.
+/// - The source `date_add(start, days)` itself returns a date whatever the
+///   operand, so it is kept as is.
 #[test]
 fn hive_family_date_and_timestamp_arithmetic() {
-    // Spark/Databricks: timestamp addition keeps the timestamp and accepts a
-    // column amount.
+    // Spark/Databricks: a timestamp goes through `timestampadd`.
     validate_with_dialect(
         "SELECT TIMESTAMPADD(DAY, 3, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 3, 0, 0, 0)",
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
         Dialect::Mysql,
         Dialect::Spark,
     );
     validate_with_dialect(
         "SELECT TIMESTAMPADD(HOUR, 4, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 0, 4, 0, 0)",
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
         Dialect::Mysql,
         Dialect::Databricks,
     );
     validate_with_dialect(
-        "SELECT TIMESTAMPADD(MONTH, 1, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, 1, 0, 0, 0, 0, 0)",
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
         Dialect::Mysql,
         Dialect::Spark,
     );
     validate_with_dialect(
-        "SELECT TIMESTAMPADD(QUARTER, 2, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, (2 * 3), 0, 0, 0, 0, 0)",
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
+    );
+    // Subtraction negates the amount once.
+    validate_with_dialect(
+        "SELECT DATE_SUB(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 2 HOUR)",
+        "SELECT TIMESTAMPADD(HOUR, -(2), TIMESTAMP '2024-01-10 12:00:00')",
         Dialect::Mysql,
         Dialect::Spark,
     );
+    // A function call cannot be regrouped by the operator around it.
     validate_with_dialect(
-        "SELECT TIMESTAMPADD(WEEK, 1, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, 0, 1, 0, 0, 0, 0)",
-        Dialect::Mysql,
-        Dialect::Spark,
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
     );
+    // An inner timestamp addition makes the outer one a timestamp too.
     validate_with_dialect(
-        "SELECT TIMESTAMPADD(SECOND, 30, ts)",
-        "SELECT ts + MAKE_INTERVAL(0, 0, 0, 0, 0, 0, 30)",
+        "SELECT DATE_ADD(DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 1 HOUR), INTERVAL 1 MONTH)",
+        "SELECT TIMESTAMPADD(MONTH, 1, TIMESTAMPADD(HOUR, 1, TIMESTAMP '2024-01-10 12:00:00'))",
         Dialect::Mysql,
         Dialect::Spark,
     );
 
-    // Hive has no timestamp form that keeps the time: refuse instead of
-    // dropping it.
-    assert!(matches!(
-        transpile(
-            "SELECT TIMESTAMPADD(DAY, 3, ts)",
-            Dialect::Mysql,
-            Dialect::Hive
-        ),
-        Err(SqlglotError::UnsupportedDialectFeature(_))
-    ));
-
-    // A date operand keeps the date type: `date_add` for days, `add_months`
-    // for the calendar units, with weeks counted as seven days.
+    // Spark/Databricks: a date keeps the date type.
     validate_with_dialect(
         "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
         "SELECT DATE_ADD(d, 3)",
@@ -6221,32 +6237,8 @@ fn hive_family_date_and_timestamp_arithmetic() {
         Dialect::Spark,
     );
     validate_with_dialect(
-        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
-        "SELECT DATE_ADD(d, 3)",
-        Dialect::Mysql,
-        Dialect::Hive,
-    );
-    validate_with_dialect(
-        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
-        "SELECT ADD_MONTHS(d, 1)",
-        Dialect::Mysql,
-        Dialect::Spark,
-    );
-    validate_with_dialect(
-        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
-        "SELECT ADD_MONTHS(d, 1)",
-        Dialect::Mysql,
-        Dialect::Hive,
-    );
-    validate_with_dialect(
-        "SELECT DATE_ADD(d, INTERVAL 1 YEAR)",
-        "SELECT ADD_MONTHS(d, (1 * 12))",
-        Dialect::Mysql,
-        Dialect::Spark,
-    );
-    validate_with_dialect(
-        "SELECT DATE_ADD(d, INTERVAL 1 QUARTER)",
-        "SELECT ADD_MONTHS(d, (1 * 3))",
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE_SUB(d, 3)",
         Dialect::Mysql,
         Dialect::Spark,
     );
@@ -6257,15 +6249,126 @@ fn hive_family_date_and_timestamp_arithmetic() {
         Dialect::Spark,
     );
     validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, 1)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
         "SELECT DATE_SUB(d, INTERVAL 1 MONTH)",
         "SELECT ADD_MONTHS(d, -(1))",
         Dialect::Mysql,
         Dialect::Spark,
     );
     validate_with_dialect(
-        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
-        "SELECT DATE_SUB(d, 3)",
+        "SELECT DATE_ADD(d, INTERVAL 1 QUARTER)",
+        "SELECT ADD_MONTHS(d, (1 * 3))",
         Dialect::Mysql,
         Dialect::Spark,
     );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 YEAR)",
+        "SELECT ADD_MONTHS(d, -(1 * 12))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    // A compound amount is grouped before it is scaled.
+    validate_with_dialect(
+        "SELECT DATEADD(WEEK, n + 1, d)",
+        "SELECT DATE_ADD(d, ((n + 1) * 7))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATEADD(YEAR, n + 1, d)",
+        "SELECT ADD_MONTHS(d, ((n + 1) * 12))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+
+    // Hive: interval arithmetic for a timestamp and for the calendar units.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT ts + INTERVAL '4' HOUR",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, n, ts)",
+        "SELECT ts + INTERVAL (n) DAY",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(DATE '2024-04-30', INTERVAL 1 MONTH)",
+        "SELECT DATE '2024-04-30' + INTERVAL '1' MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL n + 1 QUARTER)",
+        "SELECT d - INTERVAL ((n + 1) * 3) MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - (start_ts + INTERVAL '1' HOUR)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive: whole days on a date keep `date_add`.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive intervals have no sub-second unit: refuse rather than guess.
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPADD(MICROSECOND, 4, ts)",
+            Dialect::Mysql,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+
+    // The source `date_add(start, days)` returns a date whatever the operand.
+    for dialect in [Dialect::Hive, Dialect::Spark, Dialect::Databricks] {
+        validate_with_dialect(
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            dialect,
+            dialect,
+        );
+    }
+}
+
+/// On the targets that write date arithmetic as `x ± INTERVAL …`, an enclosing
+/// operator must not regroup it: `end_ts - start_ts + INTERVAL '1 HOUR'` adds
+/// the hour to the difference instead of subtracting it.
+#[test]
+fn infix_date_arithmetic_keeps_its_grouping() {
+    for dialect in [Dialect::Postgres, Dialect::DuckDb] {
+        validate_with_dialect(
+            "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+            "SELECT end_ts - (start_ts + INTERVAL '1 HOUR')",
+            Dialect::Mysql,
+            dialect,
+        );
+        validate_with_dialect(
+            "SELECT 2 * DATE_ADD(d, INTERVAL 1 DAY)",
+            "SELECT 2 * (d + INTERVAL '1 DAY')",
+            Dialect::Mysql,
+            dialect,
+        );
+        // A left operand of `+`/`-` already groups correctly.
+        validate_with_dialect(
+            "SELECT DATE_ADD(d, INTERVAL 1 DAY) - x",
+            "SELECT d + INTERVAL '1 DAY' - x",
+            Dialect::Mysql,
+            dialect,
+        );
+    }
 }
