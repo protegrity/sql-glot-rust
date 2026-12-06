@@ -8929,7 +8929,18 @@ impl Parser {
             TokenType::Extract => {
                 self.advance();
                 self.expect(TokenType::LParen)?;
-                let field = self.parse_datetime_field()?;
+                let field = if self.dialect == Dialect::BigQuery && self.check_keyword("WEEK") {
+                    self.advance();
+                    DateTimeField::SundayWeek
+                } else if self.dialect == Dialect::BigQuery && self.check_keyword("DAYOFWEEK") {
+                    self.advance();
+                    DateTimeField::SundayDayOfWeek
+                } else if self.dialect == Dialect::BigQuery && self.check_keyword("ISOWEEK") {
+                    self.advance();
+                    DateTimeField::Week
+                } else {
+                    self.parse_datetime_field()?
+                };
                 self.expect(TokenType::From)?;
                 let expr = self.parse_expr()?;
                 // BigQuery: `EXTRACT(field FROM ts AT TIME ZONE 'tz')`.
@@ -9688,6 +9699,7 @@ impl Parser {
                     // itself, which is an expression rather than a function.
                     if final_order_by.is_empty()
                         && !within_group
+                        && !distinct
                         && let Some(extract) = self.clickhouse_extract_call(&name, &args)
                     {
                         return Ok(extract);
@@ -10430,23 +10442,27 @@ impl Parser {
 
     /// A ClickHouse `to*` date field as the typed `EXTRACT` it means.
     ///
-    /// `toDayOfWeek` is deliberately absent: ClickHouse numbers Monday as 1,
-    /// while the `EXTRACT(DOW)` contract is 0 = Sunday, so reading it as the
-    /// same field would change the answer.
+    /// Match the case-sensitive native spelling and, for week functions, the
+    /// exact numbering mode. The one-argument `toDayOfWeek` counts from Monday.
     fn clickhouse_extract_call(&self, name: &str, args: &[Expr]) -> Option<Expr> {
-        if self.dialect != Dialect::ClickHouse || args.len() != 1 {
+        if self.dialect != Dialect::ClickHouse {
             return None;
         }
-        let upper = name.to_uppercase();
-        let field = match upper.as_str() {
-            "TOISOWEEK" => DateTimeField::Week,
-            "TODAYOFYEAR" => DateTimeField::DayOfYear,
-            "TOUNIXTIMESTAMP" => DateTimeField::Epoch,
+        let (field, operand) = match (name, args) {
+            ("toISOWeek", [x]) => (DateTimeField::Week, x),
+            ("toDayOfYear", [x]) => (DateTimeField::DayOfYear, x),
+            ("toWeek", [x, Expr::Number(mode)]) if mode == "0" => (DateTimeField::SundayWeek, x),
+            ("toDayOfWeek", [x, Expr::Number(mode)]) if mode == "2" => {
+                (DateTimeField::DayOfWeek, x)
+            }
+            ("toDayOfWeek", [x, Expr::Number(mode)]) if mode == "3" => {
+                (DateTimeField::SundayDayOfWeek, x)
+            }
             _ => return None,
         };
         Some(Expr::Extract {
             field,
-            expr: Box::new(args[0].clone()),
+            expr: Box::new(operand.clone()),
         })
     }
 
@@ -10497,6 +10513,19 @@ impl Parser {
                 }
             }
             "DATE_DIFF" | "DATEDIFF" | "TIMESTAMPDIFF" | "TIMESTAMP_DIFF" => {
+                if self.dialect == Dialect::ClickHouse
+                    && !name.eq_ignore_ascii_case("dateDiff")
+                    && !matches!(
+                        name,
+                        "date_diff"
+                            | "DATE_DIFF"
+                            | "timestampDiff"
+                            | "timestamp_diff"
+                            | "TIMESTAMP_DIFF"
+                    )
+                {
+                    return None;
+                }
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 let second = it.next()?;
@@ -10515,7 +10544,18 @@ impl Parser {
                     };
                     // Leave dynamic units and unknown spellings as a generic call:
                     // an unrecognized unit must never replace a date operand.
-                    let unit = self.date_part_unit(&field)?;
+                    let unit = if self.dialect == Dialect::BigQuery
+                        && matches!(&field, Expr::Column { table: None, name, .. } if name.eq_ignore_ascii_case("ISOWEEK"))
+                    {
+                        DateTimeField::MondayWeek
+                    } else {
+                        match self.date_part_unit(&field)? {
+                            DateTimeField::Week if self.dialect == Dialect::ClickHouse => {
+                                DateTimeField::MondayWeek
+                            }
+                            unit => unit,
+                        }
+                    };
                     if self.dialect == Dialect::DuckDb && unit == DateTimeField::Week {
                         // DuckDB counts groups of seven calendar days for WEEK,
                         // not weekday boundaries or seven 24-hour periods.
@@ -10534,9 +10574,15 @@ impl Parser {
                         self.dialect,
                         Dialect::Trino | Dialect::Presto | Dialect::Athena | Dialect::Databricks
                     ) || (upper.starts_with("TIMESTAMP")
-                        && self.dialect != Dialect::Snowflake)
+                        && !matches!(self.dialect, Dialect::Snowflake | Dialect::ClickHouse))
                     {
                         TypedFunction::TimestampDiff {
+                            start: Box::new(start),
+                            end: Box::new(end),
+                            unit,
+                        }
+                    } else if crate::dialects::is_tsql_family(self.dialect) {
+                        TypedFunction::TsqlDateDiff {
                             start: Box::new(start),
                             end: Box::new(end),
                             unit,
@@ -10613,6 +10659,16 @@ impl Parser {
             "CURRENT_DATE" => TypedFunction::CurrentDate,
             "CURRENT_TIME" | "CURTIME" => TypedFunction::CurrentTime,
             "CURRENT_TIMESTAMP" | "NOW" | "GETDATE" | "SYSDATE" => TypedFunction::CurrentTimestamp,
+            "TOUNIXTIMESTAMP"
+                if self.dialect == Dialect::ClickHouse
+                    && name == "toUnixTimestamp"
+                    && !distinct
+                    && args.len() == 1 =>
+            {
+                TypedFunction::UnixTimestamp {
+                    expr: Box::new(args.into_iter().next()?),
+                }
+            }
             "STR_TO_TIME" | "STR_TO_DATE" | "TO_TIMESTAMP" | "PARSE_TIMESTAMP"
             | "PARSE_DATETIME" | "STRPTIME" | "DATE_PARSE" => {
                 let (expr, format) = self.format_function_args(&upper, args)?;
