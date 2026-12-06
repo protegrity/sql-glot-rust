@@ -30,6 +30,19 @@ pub struct Parser {
     /// Count syntax accepted without an equivalent AST representation. CTAS
     /// snapshots this counter to detect known unsupported clauses in nested queries.
     unmodeled_syntax: usize,
+    /// Set while parsing a SELECT that is an operand of UNION/INTERSECT/EXCEPT.
+    /// Its trailing ORDER BY / LIMIT / OFFSET / FETCH then belong to the whole
+    /// set operation, so the SELECT leaves them unparsed.
+    set_operand: bool,
+}
+
+/// The ORDER BY / LIMIT / OFFSET / FETCH clauses that close a query.
+#[derive(Default)]
+struct QueryTail {
+    order_by: Vec<OrderByItem>,
+    limit: Option<Expr>,
+    offset: Option<Expr>,
+    fetch_first: Option<Expr>,
 }
 
 impl Parser {
@@ -44,6 +57,7 @@ impl Parser {
             preserve_comments: false,
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
+            set_operand: false,
         })
     }
 
@@ -58,6 +72,7 @@ impl Parser {
             preserve_comments: true,
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
+            set_operand: false,
         })
     }
 
@@ -74,6 +89,7 @@ impl Parser {
             preserve_comments: false,
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
+            set_operand: false,
         })
     }
 
@@ -93,6 +109,7 @@ impl Parser {
             preserve_comments: true,
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
+            set_operand: false,
         })
     }
 
@@ -824,8 +841,9 @@ impl Parser {
         // (most importantly `OPTION (MAXRECURSION n)` for recursive CTEs). This
         // is only reached at true statement top level — subqueries, CTEs,
         // derived tables and set-op branches all parse via
-        // `parse_statement_inner`, so recognizing it here cannot false-match a
-        // trailing `IN (...)`, a subquery, or a column named `option`. The
+        // `parse_statement_inner` or `parse_select_body`, so recognizing it
+        // here cannot false-match a trailing `IN (...)`, a subquery, or a
+        // column named `option`. The
         // clause is captured opaquely and carried on the AST so it survives a
         // `parse -> generate` round-trip; the generator emits it only for the
         // T-SQL family and drops it for dialects that have no such clause.
@@ -1611,6 +1629,7 @@ impl Parser {
     // ── SELECT ──────────────────────────────────────────────────────
 
     fn parse_select_body(&mut self, ctes: Vec<Cte>) -> Result<SelectStatement> {
+        let set_operand = std::mem::take(&mut self.set_operand);
         // DuckDB allows starting a query with `FROM ...` and implies
         // `SELECT *`. Detect that and synthesise the wildcard projection.
         let from_first = !matches!(self.peek_type(), TokenType::Select)
@@ -1877,6 +1896,76 @@ impl Parser {
             vec![]
         };
 
+        let QueryTail {
+            order_by,
+            limit,
+            offset,
+            fetch_first,
+        } = if set_operand {
+            QueryTail::default()
+        } else {
+            self.parse_query_tail()?
+        };
+
+        // ClickHouse trailing `WITH TOTALS` / `WITH TIES` / `WITH ROLLUP` /
+        // `WITH CUBE` / `WITH FILL` modifiers in subquery position. These
+        // are query-level modifiers we don't model; swallow so the
+        // surrounding `)` is reached.
+        if matches!(self.peek_type(), TokenType::With) {
+            let after = self.peek_offset(1);
+            let is_postfix_modifier = after
+                .map(|t| {
+                    matches!(
+                        t.token_type,
+                        TokenType::Identifier | TokenType::Cube | TokenType::Rollup
+                    ) && matches!(
+                        t.value.to_uppercase().as_str(),
+                        "TOTALS" | "TIES" | "FILL" | "ROLLUP" | "CUBE"
+                    )
+                })
+                .unwrap_or(false);
+            if is_postfix_modifier {
+                self.unmodeled_syntax += 1;
+                self.advance(); // WITH
+                self.advance(); // modifier keyword
+            }
+        }
+
+        // ClickHouse `SETTINGS k = v, ...` / `FORMAT <name>` and MySQL
+        // `INTO OUTFILE 'file'` style trailing clauses. None of these have
+        // a dedicated AST representation; consume to keep the surrounding
+        // statement parseable.
+        if self.check_keyword("SETTINGS")
+            || self.check_keyword("FORMAT")
+            || self.check_keyword("INTO")
+        {
+            self.unmodeled_syntax += 1;
+            self.skip_trailing_options();
+        }
+
+        Ok(SelectStatement {
+            comments: vec![],
+            ctes,
+            distinct,
+            top,
+            columns,
+            from,
+            joins,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            limit,
+            offset,
+            fetch_first,
+            qualify,
+            window_definitions,
+            query_options: None,
+        })
+    }
+
+    /// Parse the ORDER BY / LIMIT / OFFSET / FETCH clauses that close a query.
+    fn parse_query_tail(&mut self) -> Result<QueryTail> {
         let order_by = if self.match_token(TokenType::Order) {
             self.expect(TokenType::By)?;
             self.parse_order_by_items()?
@@ -1967,60 +2056,11 @@ impl Parser {
             None
         };
 
-        // ClickHouse trailing `WITH TOTALS` / `WITH TIES` / `WITH ROLLUP` /
-        // `WITH CUBE` / `WITH FILL` modifiers in subquery position. These
-        // are query-level modifiers we don't model; swallow so the
-        // surrounding `)` is reached.
-        if matches!(self.peek_type(), TokenType::With) {
-            let after = self.peek_offset(1);
-            let is_postfix_modifier = after
-                .map(|t| {
-                    matches!(
-                        t.token_type,
-                        TokenType::Identifier | TokenType::Cube | TokenType::Rollup
-                    ) && matches!(
-                        t.value.to_uppercase().as_str(),
-                        "TOTALS" | "TIES" | "FILL" | "ROLLUP" | "CUBE"
-                    )
-                })
-                .unwrap_or(false);
-            if is_postfix_modifier {
-                self.unmodeled_syntax += 1;
-                self.advance(); // WITH
-                self.advance(); // modifier keyword
-            }
-        }
-
-        // ClickHouse `SETTINGS k = v, ...` / `FORMAT <name>` and MySQL
-        // `INTO OUTFILE 'file'` style trailing clauses. None of these have
-        // a dedicated AST representation; consume to keep the surrounding
-        // statement parseable.
-        if self.check_keyword("SETTINGS")
-            || self.check_keyword("FORMAT")
-            || self.check_keyword("INTO")
-        {
-            self.unmodeled_syntax += 1;
-            self.skip_trailing_options();
-        }
-
-        Ok(SelectStatement {
-            comments: vec![],
-            ctes,
-            distinct,
-            top,
-            columns,
-            from,
-            joins,
-            where_clause,
-            group_by,
-            having,
+        Ok(QueryTail {
             order_by,
             limit,
             offset,
             fetch_first,
-            qualify,
-            window_definitions,
-            query_options: None,
         })
     }
 
@@ -2040,92 +2080,130 @@ impl Parser {
         Ok(defs)
     }
 
-    /// Check if we should parse a set operation (UNION / INTERSECT / EXCEPT)
-    fn maybe_parse_set_operation(&mut self, left: Statement) -> Result<Statement> {
-        let op = match self.peek_type() {
-            TokenType::Union => SetOperationType::Union,
-            TokenType::Intersect => SetOperationType::Intersect,
-            TokenType::Except => SetOperationType::Except,
-            _ => {
-                // Spark / Oracle `MINUS` as a synonym for `EXCEPT`.
-                if self.is_name_token() && self.peek().value.eq_ignore_ascii_case("MINUS") {
-                    self.advance();
-                    let all = self.match_token(TokenType::All);
-                    let _ = self.match_token(TokenType::Distinct);
-                    let right = self.parse_statement_inner()?;
-                    return Ok(Statement::SetOperation(SetOperationStatement {
-                        comments: vec![],
-                        op: SetOperationType::Except,
-                        all,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                        order_by: vec![],
-                        limit: None,
-                        offset: None,
-                        query_options: None,
-                    }));
-                }
-                return Ok(left);
+    /// The set operator at the cursor, if any. Spark / Oracle `MINUS` is a
+    /// synonym for `EXCEPT`.
+    fn peek_set_operator(&self) -> Option<SetOperationType> {
+        match self.peek_type() {
+            TokenType::Union => Some(SetOperationType::Union),
+            TokenType::Intersect => Some(SetOperationType::Intersect),
+            TokenType::Except => Some(SetOperationType::Except),
+            _ if self.is_name_token() && self.peek().value.eq_ignore_ascii_case("MINUS") => {
+                Some(SetOperationType::Except)
             }
-        };
-        self.advance();
-
-        let all = self.match_token(TokenType::All);
-        let _ = self.match_token(TokenType::Distinct); // UNION DISTINCT
-
-        // DuckDB `UNION ALL BY NAME` / `UNION BY NAME` — column-name-based
-        // set operation. Swallow the modifier so the inner SELECT parses.
-        if self.match_token(TokenType::By) {
-            self.unmodeled_syntax += 1;
-            if self.is_name_token() && self.peek().value.eq_ignore_ascii_case("NAME") {
-                self.advance();
-            }
+            _ => None,
         }
+    }
 
-        let right = self.parse_statement_inner()?;
+    /// INTERSECT binds tighter than UNION and EXCEPT.
+    fn set_operator_precedence(op: &SetOperationType) -> u8 {
+        match op {
+            SetOperationType::Intersect => 2,
+            SetOperationType::Union | SetOperationType::Except => 1,
+        }
+    }
 
-        // Check for further set operations chaining
-        let combined = Statement::SetOperation(SetOperationStatement {
-            comments: vec![],
-            op,
-            all,
-            left: Box::new(left),
-            right: Box::new(right),
-            order_by: vec![],
-            limit: None,
-            offset: None,
-            query_options: None,
-        });
+    /// Parse any set operations following `left`, then the ORDER BY / LIMIT /
+    /// OFFSET / FETCH that apply to the whole result.
+    fn maybe_parse_set_operation(&mut self, left: Statement) -> Result<Statement> {
+        if self.peek_set_operator().is_none() {
+            return Ok(left);
+        }
+        let mut stmt = self.parse_set_operation_chain(left, 1)?;
+        if let Statement::SetOperation(sop) = &mut stmt {
+            let tail = self.parse_query_tail()?;
+            sop.order_by = tail.order_by;
+            sop.offset = tail.offset;
+            // `FETCH FIRST n ROWS ONLY` is `LIMIT n`.
+            sop.limit = tail.limit.or(tail.fetch_first);
+        }
+        // ClickHouse `SETTINGS` / `FORMAT` and MySQL `INTO OUTFILE` trailers.
+        if self.check_keyword("SETTINGS")
+            || self.check_keyword("FORMAT")
+            || self.check_keyword("INTO")
+        {
+            self.unmodeled_syntax += 1;
+            self.skip_trailing_options();
+        }
+        Ok(stmt)
+    }
 
-        // Parse trailing ORDER BY / LIMIT / OFFSET that applies to the whole set operation
-        if matches!(
-            self.peek_type(),
-            TokenType::Union | TokenType::Intersect | TokenType::Except
-        ) {
-            self.maybe_parse_set_operation(combined)
-        } else {
-            // Check for global ORDER BY / LIMIT
-            if let Statement::SetOperation(mut sop) = combined {
-                if self.match_token(TokenType::Order) {
-                    self.expect(TokenType::By)?;
-                    sop.order_by = self.parse_order_by_items()?;
-                }
-                if self.match_token(TokenType::Limit) {
-                    sop.limit = Some(self.parse_expr()?);
-                }
-                if self.match_token(TokenType::Offset) {
-                    sop.offset = Some(self.parse_expr()?);
-                    // ANSI SQL:2008 / T-SQL: OFFSET n ROWS. Consume optional ROW(S).
-                    let _ = self.match_token(TokenType::Rows) || self.match_keyword("ROW");
-                }
-                // Accept trailing LIMIT after OFFSET (OFFSET n LIMIT m ordering).
-                if sop.limit.is_none() && self.match_token(TokenType::Limit) {
-                    sop.limit = Some(self.parse_expr()?);
-                }
-                Ok(Statement::SetOperation(sop))
-            } else {
-                Ok(combined)
+    /// Fold set operators of at least `min_precedence` into a left-associative
+    /// tree, letting tighter operators claim their right operand first.
+    fn parse_set_operation_chain(
+        &mut self,
+        mut left: Statement,
+        min_precedence: u8,
+    ) -> Result<Statement> {
+        while let Some(op) = self.peek_set_operator() {
+            let precedence = Self::set_operator_precedence(&op);
+            if precedence < min_precedence {
+                break;
             }
+            self.advance();
+            let all = self.match_token(TokenType::All);
+            let _ = self.match_token(TokenType::Distinct); // UNION DISTINCT
+
+            // DuckDB `UNION ALL BY NAME` / `UNION BY NAME` — column-name-based
+            // set operation. Swallow the modifier so the inner SELECT parses.
+            if self.match_token(TokenType::By) {
+                self.unmodeled_syntax += 1;
+                if self.is_name_token() && self.peek().value.eq_ignore_ascii_case("NAME") {
+                    self.advance();
+                }
+            }
+
+            let mut right = self.parse_set_operand()?;
+            while let Some(next) = self.peek_set_operator() {
+                if Self::set_operator_precedence(&next) <= precedence {
+                    break;
+                }
+                right = self.parse_set_operation_chain(right, precedence + 1)?;
+            }
+            left = Statement::SetOperation(SetOperationStatement {
+                comments: vec![],
+                op,
+                all,
+                left: Box::new(left),
+                right: Box::new(right),
+                order_by: vec![],
+                limit: None,
+                offset: None,
+                query_options: None,
+            });
+        }
+        Ok(left)
+    }
+
+    /// Parse one operand of a set operation. A bare SELECT stops before its
+    /// trailing ORDER BY / LIMIT, which belong to the set operation; a
+    /// parenthesised query keeps its own.
+    fn parse_set_operand(&mut self) -> Result<Statement> {
+        match self.peek_type() {
+            TokenType::Select | TokenType::From => {
+                self.set_operand = true;
+                let select = self.parse_select_body(vec![]);
+                self.set_operand = false;
+                Ok(Statement::Select(select?))
+            }
+            TokenType::LParen
+                if matches!(
+                    self.peek_offset(1).map(|t| &t.token_type),
+                    Some(
+                        TokenType::Select
+                            | TokenType::With
+                            | TokenType::From
+                            | TokenType::Values
+                            | TokenType::Table
+                            | TokenType::LParen
+                    )
+                ) =>
+            {
+                self.advance();
+                let inner = self.parse_statement_inner()?;
+                self.expect(TokenType::RParen)?;
+                Ok(inner)
+            }
+            _ => self.parse_statement_inner(),
         }
     }
 
@@ -9977,6 +10055,12 @@ impl Parser {
         }
         // Spark / DataBricks UDTF call: `UDTF(TABLE(t) [PARTITION BY cols]
         // [ORDER BY cols])`. Swallow the table-argument modifiers opaquely.
+        // Any other ORDER BY is an aggregate's (`STRING_AGG(x, ',' ORDER BY
+        // y)`) and is left for the caller.
+        let mut table_argument = matches!(
+            &expr,
+            Expr::Function { name, .. } if name.eq_ignore_ascii_case("TABLE")
+        );
         if self.peek_type() == &TokenType::Partition
             && self
                 .peek_offset(1)
@@ -9990,8 +10074,10 @@ impl Parser {
             while self.match_token(TokenType::Comma) {
                 let _ = self.parse_expr()?;
             }
+            table_argument = true;
         }
-        if self.peek_type() == &TokenType::Order
+        if table_argument
+            && self.peek_type() == &TokenType::Order
             && self
                 .peek_offset(1)
                 .map(|t| matches!(t.token_type, TokenType::By))

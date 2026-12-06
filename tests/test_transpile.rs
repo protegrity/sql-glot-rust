@@ -4489,11 +4489,11 @@ fn cr031_exists_subquery_limit_tsql() {
 
 #[test]
 fn cr031_setop_branches_limit_tsql() {
-    // Both UNION branches are rewritten (a top-level set-op is never visited by
-    // the shallow transform_statement pass at all).
+    // The first branch's LIMIT becomes TOP; the trailing LIMIT limits the whole
+    // UNION, which T-SQL spells OFFSET … FETCH after an ORDER BY.
     validate_with_dialect(
         "SELECT id FROM t LIMIT 5 UNION SELECT id FROM u LIMIT 5",
-        "SELECT TOP 5 id FROM t UNION SELECT TOP 5 id FROM u",
+        "SELECT TOP 5 id FROM t UNION SELECT id FROM u ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -4536,9 +4536,11 @@ fn cr031_nested_orderby_no_limit_preserved_oracle() {
 
 #[test]
 fn cr031_setop_branch_orderby_stripped_tsql() {
+    // The first branch's no-op ORDER BY is dropped; the trailing one sorts the
+    // whole UNION and is kept.
     validate_with_dialect(
         "SELECT id FROM t ORDER BY id UNION SELECT id FROM u ORDER BY id",
-        "SELECT id FROM t UNION SELECT id FROM u",
+        "SELECT id FROM t UNION SELECT id FROM u ORDER BY id",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -6890,6 +6892,232 @@ fn full_outer_join_refused_on_mysql() {
             "SELECT * FROM a FULL JOIN b ON a.id = b.id",
             Dialect::Ansi,
             target,
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Set-operation ORDER BY / LIMIT, and STRING_AGG ordering
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn set_operation(sql: &str, dialect: Dialect) -> sqlglot_rust::ast::SetOperationStatement {
+    match parse(sql, dialect).unwrap() {
+        Statement::SetOperation(sop) => sop,
+        other => panic!("expected a set operation for {sql}, got {other:?}"),
+    }
+}
+
+/// A trailing ORDER BY / LIMIT sorts and limits the whole set operation, not
+/// its last branch.
+#[test]
+fn set_operation_trailing_clauses_apply_to_whole_result() {
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 1",
+        Dialect::Postgres,
+    );
+    assert_eq!(sop.order_by.len(), 1);
+    assert!(sop.limit.is_some() && sop.offset.is_some());
+    let Statement::Select(right) = sop.right.as_ref() else {
+        panic!("expected a SELECT branch");
+    };
+    assert!(right.order_by.is_empty() && right.limit.is_none() && right.offset.is_none());
+
+    // FETCH FIRST n ROWS ONLY is the same limit.
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        Dialect::Postgres,
+    );
+    assert!(sop.limit.is_some());
+
+    // A parenthesised branch keeps its own clauses.
+    let sop = set_operation(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        Dialect::Postgres,
+    );
+    assert!(sop.order_by.is_empty() && sop.limit.is_none());
+    let Statement::Select(right) = sop.right.as_ref() else {
+        panic!("expected a SELECT branch");
+    };
+    assert_eq!(right.order_by.len(), 1);
+    assert!(right.limit.is_some());
+}
+
+/// UNION and EXCEPT chain left to right; INTERSECT binds tighter.
+#[test]
+fn set_operation_chains_follow_standard_precedence() {
+    let sop = set_operation(
+        "SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM v",
+        Dialect::Ansi,
+    );
+    assert!(matches!(sop.left.as_ref(), Statement::SetOperation(_)));
+    assert!(matches!(sop.right.as_ref(), Statement::Select(_)));
+
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        Dialect::Ansi,
+    );
+    assert!(matches!(sop.left.as_ref(), Statement::Select(_)));
+    assert!(matches!(
+        sop.right.as_ref(),
+        Statement::SetOperation(inner) if inner.op == sqlglot_rust::ast::SetOperationType::Intersect
+    ));
+}
+
+/// Targets without LIMIT get OFFSET … FETCH on the set operation; T-SQL also
+/// needs an ORDER BY and an OFFSET before FETCH.
+#[test]
+fn set_operation_limit_lowering() {
+    for (sql, target, expected) in [
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION ALL SELECT a FROM u LIMIT 3",
+            Dialect::Fabric,
+            "SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 5",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 5 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+            Dialect::Oracle,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 5",
+            Dialect::Oracle,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 5 ROWS FETCH FIRST 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+            Dialect::Postgres,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::Postgres, target);
+    }
+}
+
+/// Operands that carry their own ORDER BY / LIMIT, or a looser set operation,
+/// keep their grouping. SQLite cannot parenthesise an operand and gives every
+/// operator the same precedence, so it groups through a derived table.
+#[test]
+fn set_operation_operands_keep_their_grouping() {
+    for sql in [
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "(SELECT a FROM t ORDER BY a LIMIT 1) UNION SELECT a FROM u",
+        "SELECT a FROM t UNION (SELECT a FROM u UNION ALL SELECT a FROM v)",
+        "(SELECT a FROM t UNION SELECT a FROM u) INTERSECT SELECT a FROM v",
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        "SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM v",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::Postgres, Dialect::Postgres);
+    }
+    validate_with_dialect(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "SELECT a FROM t UNION (SELECT TOP 1 a FROM u ORDER BY a)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "SELECT a FROM t UNION SELECT * FROM (SELECT a FROM u ORDER BY a LIMIT 1)",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        "SELECT a FROM t UNION SELECT * FROM (SELECT a FROM u INTERSECT SELECT a FROM v)",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+}
+
+/// STRING_AGG orders its input inside the argument list, except on T-SQL,
+/// which only accepts WITHIN GROUP and has no STRING_AGG(DISTINCT …).
+#[test]
+fn string_agg_order_by_placement() {
+    for (sql, read, write, expected) in [
+        (
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+            Dialect::Postgres,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',' ORDER BY a DESC) FROM t",
+            Dialect::Postgres,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY a DESC SEPARATOR ';') FROM t",
+            Dialect::Mysql,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ';') WITHIN GROUP (ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY a DESC SEPARATOR ';') FROM t",
+            Dialect::Mysql,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ';' ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            Dialect::Tsql,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            Dialect::Tsql,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT ARRAY_AGG(a ORDER BY a) FROM t",
+            Dialect::Postgres,
+            Dialect::Postgres,
+            "SELECT ARRAY_AGG(a ORDER BY a) FROM t",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, read, write);
+    }
+    for (sql, read) in [
+        (
+            "SELECT STRING_AGG(DISTINCT a, ',' ORDER BY a) FROM t",
+            Dialect::Postgres,
+        ),
+        ("SELECT GROUP_CONCAT(DISTINCT a) FROM t", Dialect::Mysql),
+    ] {
+        assert!(
+            matches!(
+                transpile(sql, read, Dialect::Tsql),
+                Err(SqlglotError::UnsupportedDialectFeature(_))
+            ),
+            "{sql}"
+        );
+    }
+    // A Spark table argument's PARTITION BY / ORDER BY is still accepted.
+    for sql in [
+        "SELECT my_udtf(TABLE(t) PARTITION BY a ORDER BY b)",
+        "SELECT my_udtf(TABLE(t) ORDER BY b)",
+    ] {
+        validate_with_dialect(
+            sql,
+            "SELECT my_udtf(TABLE(t))",
+            Dialect::Spark,
+            Dialect::Spark,
         );
     }
 }
