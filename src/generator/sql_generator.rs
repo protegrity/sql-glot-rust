@@ -43,10 +43,6 @@ pub struct Generator {
     /// Target dialect for dialect-specific generation (typed functions).
     dialect: Option<Dialect>,
     pub(crate) unsupported: Option<String>,
-    /// Set while generating the right branch of a set operation. The parser
-    /// attaches a trailing `ORDER BY` to that branch, so it sorts the whole
-    /// set-operation result rather than the branch.
-    set_op_tail: bool,
 }
 
 impl Generator {
@@ -58,7 +54,6 @@ impl Generator {
             indent: 0,
             dialect: None,
             unsupported: None,
-            set_op_tail: false,
         }
     }
 
@@ -75,7 +70,6 @@ impl Generator {
             indent: 0,
             dialect: None,
             unsupported: None,
-            set_op_tail: false,
         }
     }
 
@@ -88,7 +82,6 @@ impl Generator {
             indent: 0,
             dialect: Some(dialect),
             unsupported: None,
-            set_op_tail: false,
         }
     }
 
@@ -324,11 +317,6 @@ impl Generator {
     // ── SELECT ──────────────────────────────────────────────────
 
     fn gen_select(&mut self, sel: &SelectStatement) {
-        let order_by_scope = if std::mem::take(&mut self.set_op_tail) {
-            OrderByScope::SetOperation
-        } else {
-            OrderByScope::Select(sel)
-        };
         // CTEs
         if !sel.ctes.is_empty() {
             self.gen_ctes(&sel.ctes);
@@ -463,7 +451,7 @@ impl Generator {
             }
         }
 
-        self.gen_order_by(&sel.order_by, order_by_scope);
+        self.gen_order_by(&sel.order_by, OrderByScope::Select(sel));
 
         if let Some(limit) = &sel.limit {
             self.sep();
@@ -1058,7 +1046,7 @@ impl Generator {
     // ── Set operations ──────────────────────────────────────────
 
     fn gen_set_operation(&mut self, sop: &SetOperationStatement) {
-        self.gen_statement(&sop.left);
+        self.gen_set_operand(&sop.left, sop, false);
         let op_kw = match sop.op {
             SetOperationType::Union => "UNION",
             SetOperationType::Intersect => "INTERSECT",
@@ -1071,24 +1059,103 @@ impl Generator {
             self.write_keyword("ALL");
         }
         self.sep();
-        self.set_op_tail = true;
-        self.gen_statement(&sop.right);
-        self.set_op_tail = false;
+        self.gen_set_operand(&sop.right, sop, true);
 
         self.gen_order_by(&sop.order_by, OrderByScope::SetOperation);
 
-        if let Some(limit) = &sop.limit {
-            self.sep();
-            self.write_keyword("LIMIT ");
-            self.gen_expr(limit);
-        }
-        if let Some(offset) = &sop.offset {
-            self.sep();
-            self.write_keyword("OFFSET ");
-            self.gen_expr(offset);
+        let is_tsql = matches!(self.dialect, Some(Dialect::Tsql | Dialect::Fabric));
+        let is_oracle = matches!(self.dialect, Some(Dialect::Oracle));
+        if (is_tsql || is_oracle) && (sop.limit.is_some() || sop.offset.is_some()) {
+            // Neither has LIMIT; both use OFFSET … ROWS FETCH … ROWS ONLY, and
+            // T-SQL requires an ORDER BY and an OFFSET before FETCH.
+            if is_tsql && sop.order_by.is_empty() {
+                self.sep();
+                self.write_keyword("ORDER BY (SELECT NULL)");
+            }
+            if is_tsql || sop.offset.is_some() {
+                self.sep();
+                self.write_keyword("OFFSET ");
+                match &sop.offset {
+                    Some(offset) => self.gen_expr(offset),
+                    None => self.write("0"),
+                }
+                self.write(" ");
+                self.write_keyword("ROWS");
+            }
+            if let Some(limit) = &sop.limit {
+                self.sep();
+                self.write_keyword(if is_tsql {
+                    "FETCH NEXT "
+                } else {
+                    "FETCH FIRST "
+                });
+                self.gen_expr(limit);
+                self.write(" ");
+                self.write_keyword("ROWS ONLY");
+            }
+        } else {
+            if let Some(limit) = &sop.limit {
+                self.sep();
+                self.write_keyword("LIMIT ");
+                self.gen_expr(limit);
+            }
+            if let Some(offset) = &sop.offset {
+                self.sep();
+                self.write_keyword("OFFSET ");
+                self.gen_expr(offset);
+            }
         }
 
         self.gen_query_options(&sop.query_options);
+    }
+
+    /// Write one operand of a set operation, grouping it when it would
+    /// otherwise read differently: when it has its own ORDER BY / LIMIT, or
+    /// is a set operation that does not bind tighter than its parent.
+    fn gen_set_operand(
+        &mut self,
+        operand: &Statement,
+        parent: &SetOperationStatement,
+        is_right: bool,
+    ) {
+        // SQLite gives every set operator the same precedence and cannot
+        // parenthesise an operand, so it groups through a derived table.
+        let is_sqlite = matches!(self.dialect, Some(Dialect::Sqlite));
+        let precedence = |op: &SetOperationType| match op {
+            SetOperationType::Intersect => 2,
+            SetOperationType::Union | SetOperationType::Except => 1,
+        };
+        let needs_group = match operand {
+            Statement::Select(sel) => {
+                !sel.order_by.is_empty()
+                    || sel.limit.is_some()
+                    || sel.offset.is_some()
+                    || sel.fetch_first.is_some()
+                    || (is_right && !sel.ctes.is_empty())
+            }
+            Statement::SetOperation(inner) => {
+                let has_tail =
+                    !inner.order_by.is_empty() || inner.limit.is_some() || inner.offset.is_some();
+                let looser = if is_right {
+                    is_sqlite || precedence(&inner.op) <= precedence(&parent.op)
+                } else {
+                    !is_sqlite && precedence(&inner.op) < precedence(&parent.op)
+                };
+                has_tail || looser
+            }
+            _ => false,
+        };
+        if !needs_group {
+            self.gen_statement(operand);
+        } else if is_sqlite {
+            self.write_keyword("SELECT * FROM (");
+            self.gen_statement(operand);
+            self.write(")");
+        } else {
+            self.write("(");
+            self.gen_statement(operand);
+            self.write(")");
+        }
     }
 
     /// Emit a T-SQL statement-tail `OPTION ( ... )` query hint when present.
@@ -2671,6 +2738,19 @@ impl Generator {
                 {
                     return;
                 }
+                // STRING_AGG orders its input inside the argument list,
+                // except on T-SQL, which only accepts WITHIN GROUP.
+                let within_group = if name.eq_ignore_ascii_case("STRING_AGG") {
+                    if *distinct && self.is_tsql_family() {
+                        self.refuse_tsql_string_agg_distinct();
+                    }
+                    match self.dialect {
+                        Some(_) => self.is_tsql_family(),
+                        None => *within_group,
+                    }
+                } else {
+                    *within_group
+                };
                 self.write(name);
                 self.write("(");
                 if *distinct {
@@ -2678,7 +2758,7 @@ impl Generator {
                 }
                 self.gen_expr_list(args);
                 // Aggregate ORDER BY embedded in the argument list (not WITHIN GROUP).
-                if !*within_group && !order_by.is_empty() {
+                if !within_group && !order_by.is_empty() {
                     self.write(" ");
                     self.write_keyword("ORDER BY ");
                     self.gen_order_by_items_inline(order_by, OrderByScope::Aggregate);
@@ -2686,7 +2766,7 @@ impl Generator {
                 self.write(")");
 
                 // WITHIN GROUP (ORDER BY ...) — ordered-set aggregates.
-                if *within_group && !order_by.is_empty() {
+                if within_group && !order_by.is_empty() {
                     self.write(" ");
                     self.write_keyword("WITHIN GROUP (ORDER BY ");
                     self.gen_order_by_items_inline(order_by, OrderByScope::Aggregate);
@@ -4923,7 +5003,12 @@ impl Generator {
         let is_listagg = matches!(dialect, Some(Dialect::Oracle) | Some(Dialect::Snowflake));
 
         if is_string_agg {
-            // STRING_AGG(expr, sep [ORDER BY ...])
+            // STRING_AGG(expr, sep [ORDER BY ...]); T-SQL only accepts
+            // STRING_AGG(expr, sep) [WITHIN GROUP (ORDER BY ...)].
+            let is_tsql = self.is_tsql_family();
+            if distinct && is_tsql {
+                self.refuse_tsql_string_agg_distinct();
+            }
             self.write_keyword("STRING_AGG(");
             if distinct {
                 self.write_keyword("DISTINCT ");
@@ -4934,11 +5019,18 @@ impl Generator {
                 Some(s) => self.gen_expr(s),
                 None => self.write("','"),
             }
-            if !order_by.is_empty() {
+            if !order_by.is_empty() && !is_tsql {
                 self.write(" ");
                 self.gen_group_concat_order_by(order_by);
             }
             self.write(")");
+            if !order_by.is_empty() && is_tsql {
+                self.write(" ");
+                self.write_keyword("WITHIN GROUP");
+                self.write(" (");
+                self.gen_group_concat_order_by(order_by);
+                self.write(")");
+            }
         } else if is_listagg {
             // LISTAGG(expr, sep) WITHIN GROUP (ORDER BY ...)
             self.write_keyword("LISTAGG(");
@@ -4988,6 +5080,17 @@ impl Generator {
             }
             self.write(")");
         }
+    }
+
+    fn is_tsql_family(&self) -> bool {
+        matches!(self.dialect, Some(Dialect::Tsql | Dialect::Fabric))
+    }
+
+    fn refuse_tsql_string_agg_distinct(&mut self) {
+        let target = self.dialect.unwrap_or(Dialect::Tsql);
+        self.unsupported.get_or_insert_with(|| {
+            format!("STRING_AGG(DISTINCT ...) has no exact translation for {target}")
+        });
     }
 
     fn gen_group_concat_exprs(&mut self, exprs: &[Expr]) {
