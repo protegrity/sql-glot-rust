@@ -15,6 +15,21 @@ struct DateArithmetic<'a> {
     whole_days: bool,
 }
 
+/// Where an ORDER BY list appears. This decides how its keys resolve when
+/// `NULLS FIRST`/`NULLS LAST` has to be emulated with a leading `CASE` key.
+#[derive(Clone, Copy)]
+enum OrderByScope<'a> {
+    /// A SELECT block: integers are select-list positions and bare names may
+    /// be select-list aliases.
+    Select(&'a SelectStatement),
+    /// The result of UNION/INTERSECT/EXCEPT.
+    SetOperation,
+    /// A window specification.
+    Window,
+    /// An aggregate (`GROUP_CONCAT`, `STRING_AGG`, `WITHIN GROUP`).
+    Aggregate,
+}
+
 /// SQL code generator that converts an AST into a SQL string.
 ///
 /// Supports all statement and expression types defined in the AST,
@@ -28,6 +43,10 @@ pub struct Generator {
     /// Target dialect for dialect-specific generation (typed functions).
     dialect: Option<Dialect>,
     pub(crate) unsupported: Option<String>,
+    /// Set while generating the right branch of a set operation. The parser
+    /// attaches a trailing `ORDER BY` to that branch, so it sorts the whole
+    /// set-operation result rather than the branch.
+    set_op_tail: bool,
 }
 
 impl Generator {
@@ -39,6 +58,7 @@ impl Generator {
             indent: 0,
             dialect: None,
             unsupported: None,
+            set_op_tail: false,
         }
     }
 
@@ -55,6 +75,7 @@ impl Generator {
             indent: 0,
             dialect: None,
             unsupported: None,
+            set_op_tail: false,
         }
     }
 
@@ -67,6 +88,7 @@ impl Generator {
             indent: 0,
             dialect: Some(dialect),
             unsupported: None,
+            set_op_tail: false,
         }
     }
 
@@ -302,6 +324,11 @@ impl Generator {
     // ── SELECT ──────────────────────────────────────────────────
 
     fn gen_select(&mut self, sel: &SelectStatement) {
+        let order_by_scope = if std::mem::take(&mut self.set_op_tail) {
+            OrderByScope::SetOperation
+        } else {
+            OrderByScope::Select(sel)
+        };
         // CTEs
         if !sel.ctes.is_empty() {
             self.gen_ctes(&sel.ctes);
@@ -436,7 +463,7 @@ impl Generator {
             }
         }
 
-        self.gen_order_by(&sel.order_by);
+        self.gen_order_by(&sel.order_by, order_by_scope);
 
         if let Some(limit) = &sel.limit {
             self.sep();
@@ -798,7 +825,20 @@ impl Generator {
             JoinType::Inner => "INNER JOIN",
             JoinType::Left => "LEFT JOIN",
             JoinType::Right => "RIGHT JOIN",
-            JoinType::Full => "FULL JOIN",
+            JoinType::Full => {
+                // MySQL has no FULL OUTER JOIN, and the emulation needs a
+                // column to test for the anti-join side, which the statement
+                // alone does not determine. Refuse instead of writing a join
+                // MySQL cannot parse.
+                if matches!(self.dialect, Some(Dialect::Mysql)) {
+                    self.unsupported.get_or_insert_with(|| {
+                        "FULL OUTER JOIN has no exact translation for MySQL; emulate it \
+                         with a LEFT JOIN and an anti-RIGHT JOIN on a NOT NULL column"
+                            .to_string()
+                    });
+                }
+                "FULL JOIN"
+            }
             JoinType::Cross => "CROSS JOIN",
             JoinType::Natural => "NATURAL JOIN",
             JoinType::Lateral => "LATERAL JOIN",
@@ -837,29 +877,162 @@ impl Generator {
         }
     }
 
-    fn gen_order_by_items_inline(&mut self, items: &[OrderByItem]) {
+    /// Write one ORDER BY item.
+    ///
+    /// MySQL and T-SQL have no `NULLS FIRST`/`NULLS LAST` clause; they sort
+    /// NULLs as the smallest value. When the requested placement differs from
+    /// that, a leading `CASE` key puts the NULLs where the clause asks before
+    /// the expression itself is sorted.
+    fn gen_order_by_item(&mut self, item: &OrderByItem, scope: OrderByScope<'_>) {
+        let emulate = matches!(
+            self.dialect,
+            Some(Dialect::Mysql | Dialect::Tsql | Dialect::Fabric)
+        );
+        let nulls_clause = match item.nulls_first {
+            Some(nulls_first) if emulate => {
+                // NULL-smallest already gives NULLS FIRST ascending and
+                // NULLS LAST descending.
+                if nulls_first != item.ascending
+                    && let Some(null_test) = self.nulls_order_test(item, scope)
+                {
+                    let (null_key, value_key) = if nulls_first { ("0", "1") } else { ("1", "0") };
+                    self.write_keyword("CASE WHEN ");
+                    self.gen_expr(null_test);
+                    self.write(" ");
+                    self.write_keyword("IS NULL THEN ");
+                    self.write(null_key);
+                    self.write(" ");
+                    self.write_keyword("ELSE ");
+                    self.write(value_key);
+                    self.write(" ");
+                    self.write_keyword("END");
+                    self.write(", ");
+                }
+                None
+            }
+            other => other,
+        };
+        self.gen_expr(&item.expr);
+        if !item.ascending {
+            self.write(" ");
+            self.write_keyword("DESC");
+        }
+        if let Some(nulls_first) = nulls_clause {
+            self.write(" ");
+            self.write_keyword(if nulls_first {
+                "NULLS FIRST"
+            } else {
+                "NULLS LAST"
+            });
+        }
+    }
+
+    /// The expression a NULLS-emulating `CASE` key tests, or `None` when no
+    /// key is written: either the sort key is never NULL, or the placement
+    /// cannot be emulated in this scope (recorded as unsupported).
+    fn nulls_order_test<'a>(
+        &mut self,
+        item: &'a OrderByItem,
+        scope: OrderByScope<'a>,
+    ) -> Option<&'a Expr> {
+        let target = self.dialect.unwrap_or(Dialect::Ansi);
+        let is_tsql = matches!(target, Dialect::Tsql | Dialect::Fabric);
+        let position = match &item.expr {
+            Expr::Number(n) => n.parse::<usize>().ok(),
+            _ => None,
+        };
+        const SELECT_LIST_ONLY: &str = "; every ORDER BY key must appear in the select list";
+        let refusal = match scope {
+            OrderByScope::Select(sel) if is_tsql && sel.distinct => {
+                Some(("under SELECT DISTINCT".to_string(), SELECT_LIST_ONLY))
+            }
+            OrderByScope::SetOperation if is_tsql => {
+                Some(("on a set operation".to_string(), SELECT_LIST_ONLY))
+            }
+            OrderByScope::Select(_) | OrderByScope::Window => None,
+            OrderByScope::SetOperation | OrderByScope::Aggregate => position.map(|n| {
+                (
+                    format!("on ORDER BY position {n} outside a SELECT list"),
+                    "",
+                )
+            }),
+        };
+        if let Some((context, detail)) = refusal {
+            self.unsupported.get_or_insert_with(|| {
+                format!(
+                    "NULLS FIRST/NULLS LAST {context} has no exact translation for {target}{detail}"
+                )
+            });
+            return None;
+        }
+
+        let mut test = &item.expr;
+        if let OrderByScope::Select(sel) = scope {
+            if let Some(n) = position {
+                // A position sorts by that select-list expression; inside the
+                // CASE key it would be a constant.
+                match n.checked_sub(1).and_then(|i| sel.columns.get(i)) {
+                    Some(SelectItem::Expr { expr, .. }) => test = expr,
+                    _ => {
+                        self.unsupported.get_or_insert_with(|| {
+                            format!(
+                                "NULLS FIRST/NULLS LAST on ORDER BY position {n}, which names no \
+                                 select-list expression, has no exact translation for {target}"
+                            )
+                        });
+                        return None;
+                    }
+                }
+            } else if let Expr::Column {
+                table: None, name, ..
+            } = &item.expr
+            {
+                // T-SQL only accepts an alias as a bare ORDER BY key, so test
+                // the aliased expression instead.
+                if let Some(aliased) = sel.columns.iter().find_map(|c| match c {
+                    SelectItem::Expr {
+                        expr,
+                        alias: Some(alias),
+                        ..
+                    } if alias.eq_ignore_ascii_case(name) => Some(expr),
+                    _ => None,
+                }) {
+                    test = aliased;
+                }
+            }
+        }
+        (!Self::never_null(test)).then_some(test)
+    }
+
+    /// Whether an expression can never evaluate to NULL, so NULL placement
+    /// does not affect its ordering.
+    fn never_null(expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(_)
+            | Expr::StringLiteral(_)
+            | Expr::NationalStringLiteral(_)
+            | Expr::Boolean(_) => true,
+            Expr::Nested(inner) => Self::never_null(inner),
+            Expr::Function { name, over, .. } => {
+                over.is_none()
+                    && ["RAND", "RANDOM", "NEWID", "UUID"]
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f))
+            }
+            _ => false,
+        }
+    }
+
+    fn gen_order_by_items_inline(&mut self, items: &[OrderByItem], scope: OrderByScope<'_>) {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.write(", ");
             }
-            self.gen_expr(&item.expr);
-            if !item.ascending {
-                self.write(" ");
-                self.write_keyword("DESC");
-            }
-            if let Some(nulls_first) = item.nulls_first {
-                if nulls_first {
-                    self.write(" ");
-                    self.write_keyword("NULLS FIRST");
-                } else {
-                    self.write(" ");
-                    self.write_keyword("NULLS LAST");
-                }
-            }
+            self.gen_order_by_item(item, scope);
         }
     }
 
-    fn gen_order_by(&mut self, items: &[OrderByItem]) {
+    fn gen_order_by(&mut self, items: &[OrderByItem], scope: OrderByScope<'_>) {
         if items.is_empty() {
             return;
         }
@@ -875,20 +1048,7 @@ impl Generator {
             if i > 0 {
                 self.write(", ");
             }
-            self.gen_expr(&item.expr);
-            if !item.ascending {
-                self.write(" ");
-                self.write_keyword("DESC");
-            }
-            if let Some(nulls_first) = item.nulls_first {
-                if nulls_first {
-                    self.write(" ");
-                    self.write_keyword("NULLS FIRST");
-                } else {
-                    self.write(" ");
-                    self.write_keyword("NULLS LAST");
-                }
-            }
+            self.gen_order_by_item(item, scope);
         }
         if self.pretty {
             self.indent_down();
@@ -911,9 +1071,11 @@ impl Generator {
             self.write_keyword("ALL");
         }
         self.sep();
+        self.set_op_tail = true;
         self.gen_statement(&sop.right);
+        self.set_op_tail = false;
 
-        self.gen_order_by(&sop.order_by);
+        self.gen_order_by(&sop.order_by, OrderByScope::SetOperation);
 
         if let Some(limit) = &sop.limit {
             self.sep();
@@ -2519,7 +2681,7 @@ impl Generator {
                 if !*within_group && !order_by.is_empty() {
                     self.write(" ");
                     self.write_keyword("ORDER BY ");
-                    self.gen_order_by_items_inline(order_by);
+                    self.gen_order_by_items_inline(order_by, OrderByScope::Aggregate);
                 }
                 self.write(")");
 
@@ -2527,7 +2689,7 @@ impl Generator {
                 if *within_group && !order_by.is_empty() {
                     self.write(" ");
                     self.write_keyword("WITHIN GROUP (ORDER BY ");
-                    self.gen_order_by_items_inline(order_by);
+                    self.gen_order_by_items_inline(order_by, OrderByScope::Aggregate);
                     self.write(")");
                 }
 
@@ -3231,20 +3393,7 @@ impl Generator {
                 if i > 0 {
                     self.write(", ");
                 }
-                self.gen_expr(&item.expr);
-                if !item.ascending {
-                    self.write(" ");
-                    self.write_keyword("DESC");
-                }
-                if let Some(nulls_first) = item.nulls_first {
-                    if nulls_first {
-                        self.write(" ");
-                        self.write_keyword("NULLS FIRST");
-                    } else {
-                        self.write(" ");
-                        self.write_keyword("NULLS LAST");
-                    }
-                }
+                self.gen_order_by_item(item, OrderByScope::Window);
             }
         }
         if let Some(frame) = &spec.frame {
@@ -4853,24 +5002,7 @@ impl Generator {
     fn gen_group_concat_order_by(&mut self, order_by: &[OrderByItem]) {
         self.write_keyword("ORDER BY");
         self.write(" ");
-        for (i, item) in order_by.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.gen_expr(&item.expr);
-            if !item.ascending {
-                self.write(" ");
-                self.write_keyword("DESC");
-            }
-            if let Some(nulls_first) = item.nulls_first {
-                self.write(" ");
-                self.write_keyword(if nulls_first {
-                    "NULLS FIRST"
-                } else {
-                    "NULLS LAST"
-                });
-            }
-        }
+        self.gen_order_by_items_inline(order_by, OrderByScope::Aggregate);
     }
 }
 

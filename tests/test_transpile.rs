@@ -6705,3 +6705,191 @@ fn date_trunc_dialect_spellings() {
         Dialect::Sqlite,
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NULLS FIRST/LAST on targets without the clause, and FULL OUTER JOIN on MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// MySQL and T-SQL have no `NULLS FIRST`/`NULLS LAST` clause and sort NULLs as
+/// the smallest value, so both received SQL they reject. A leading `CASE` key
+/// puts the NULLs where the clause asks; the window and aggregate `ORDER BY`
+/// use the same spelling. When the requested placement is already the
+/// target's default, the clause is simply dropped.
+#[test]
+fn order_nulls_first_last_emulation() {
+    for (target, expected) in [
+        (
+            Dialect::Mysql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Tsql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Fabric,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+    ] {
+        validate_with_dialect(
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 0 ELSE 1 END, a DESC",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // NULL-smallest already places NULLs this way.
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT a FROM t ORDER BY a",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a DESC NULLS LAST",
+        "SELECT a FROM t ORDER BY a DESC",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT ROW_NUMBER() OVER (ORDER BY a NULLS LAST) FROM t",
+        "SELECT ROW_NUMBER() OVER (ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a) FROM t",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT GROUP_CONCAT(a ORDER BY a NULLS LAST) FROM t",
+        "SELECT GROUP_CONCAT(a ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a) FROM t",
+        Dialect::Mysql,
+        Dialect::Mysql,
+    );
+    // A never-NULL key needs no CASE key, and evaluating RAND() twice would
+    // not sort by the same value.
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY RAND() NULLS LAST",
+        "SELECT a FROM t ORDER BY RAND()",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+
+    // Targets with the clause are unchanged.
+    for target in [
+        Dialect::Postgres,
+        Dialect::DuckDb,
+        Dialect::Doris,
+        Dialect::StarRocks,
+        Dialect::SingleStore,
+    ] {
+        validate_with_dialect(
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            Dialect::Ansi,
+            target,
+        );
+    }
+}
+
+/// Inside the `CASE` key a position would be a constant and T-SQL rejects an
+/// alias, so both are tested through the select-list expression they name.
+#[test]
+fn order_nulls_emulation_resolves_positions_and_aliases() {
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY 1 NULLS LAST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, 1",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT a, b FROM t ORDER BY 2 DESC NULLS FIRST",
+        "SELECT a, b FROM t ORDER BY CASE WHEN b IS NULL THEN 0 ELSE 1 END, 2 DESC",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a + 1 AS x FROM t ORDER BY x NULLS LAST",
+        "SELECT a + 1 AS x FROM t ORDER BY CASE WHEN a + 1 IS NULL THEN 1 ELSE 0 END, x",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+}
+
+/// Placements that cannot be emulated are refused by checked transpilation
+/// instead of producing SQL that sorts differently or does not parse.
+#[test]
+fn order_nulls_emulation_refusals() {
+    for (sql, target) in [
+        // The position names no select-list expression.
+        ("SELECT * FROM t ORDER BY 1 NULLS LAST", Dialect::Mysql),
+        ("SELECT a FROM t ORDER BY 3 NULLS LAST", Dialect::Mysql),
+        // A position over a set-operation result or inside an aggregate.
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 NULLS LAST",
+            Dialect::Mysql,
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY 1 NULLS LAST) FROM t",
+            Dialect::Mysql,
+        ),
+        // T-SQL requires every ORDER BY key of a SELECT DISTINCT in the select list.
+        (
+            "SELECT DISTINCT a FROM t ORDER BY a NULLS LAST",
+            Dialect::Tsql,
+        ),
+    ] {
+        let read = if sql.contains("GROUP_CONCAT") {
+            Dialect::Mysql
+        } else {
+            Dialect::Ansi
+        };
+        assert!(
+            matches!(
+                transpile(sql, read, target),
+                Err(SqlglotError::UnsupportedDialectFeature(_))
+            ),
+            "{sql} -> {target:?}"
+        );
+    }
+    // No CASE key is needed here, so nothing is refused.
+    validate_with_dialect(
+        "SELECT DISTINCT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT DISTINCT a FROM t ORDER BY a",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+}
+
+/// MySQL has no FULL OUTER JOIN. The emulation needs a NOT NULL column to test
+/// the anti-join side, which the statement alone does not determine, so checked
+/// transpilation refuses instead of writing a join MySQL cannot parse.
+#[test]
+fn full_outer_join_refused_on_mysql() {
+    assert!(matches!(
+        transpile(
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            Dialect::Ansi,
+            Dialect::Mysql
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+    // Targets that have the join keep it, including the MySQL-compatible ones.
+    for target in [
+        Dialect::Postgres,
+        Dialect::Tsql,
+        Dialect::Doris,
+        Dialect::StarRocks,
+        Dialect::SingleStore,
+    ] {
+        validate_with_dialect(
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            Dialect::Ansi,
+            target,
+        );
+    }
+}
