@@ -652,6 +652,38 @@ fn test_except() {
     assert_eq!(result.row_count(), 1);
 }
 
+#[test]
+fn test_set_operation_order_by_limit_applies_to_whole_result() {
+    let tables = sample_tables();
+    let result = execute(
+        "SELECT name FROM employees WHERE department = 'Sales' \
+         UNION \
+         SELECT name FROM employees WHERE department = 'Engineering' \
+         ORDER BY name LIMIT 3",
+        &tables,
+    )
+    .unwrap();
+    let names: Vec<_> = result.rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        names,
+        ["Alice", "Bob", "Carol"].map(|n| Value::String(n.to_string()))
+    );
+}
+
+#[test]
+fn test_except_chain_is_left_associative() {
+    let tables = sample_tables();
+    // (all - Sales) - Engineering, not all - (Sales - Engineering).
+    let result = execute(
+        "SELECT name FROM employees \
+         EXCEPT SELECT name FROM employees WHERE department = 'Sales' \
+         EXCEPT SELECT name FROM employees WHERE department = 'Engineering'",
+        &tables,
+    )
+    .unwrap();
+    assert_eq!(result.rows, vec![vec![Value::String("Eve".to_string())]]);
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Built-in functions
 // ═══════════════════════════════════════════════════════════════════════

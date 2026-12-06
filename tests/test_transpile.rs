@@ -2404,7 +2404,7 @@ fn test_time_format_mysql_to_bigquery() {
     // MySQL to BigQuery (BigQuery uses strftime-like format)
     validate_with_dialect(
         "SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s')",
-        "SELECT FORMAT_TIMESTAMP(created_at, '%Y-%m-%d %H:%M:%S')",
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', created_at)",
         Dialect::Mysql,
         Dialect::BigQuery,
     );
@@ -4489,11 +4489,11 @@ fn cr031_exists_subquery_limit_tsql() {
 
 #[test]
 fn cr031_setop_branches_limit_tsql() {
-    // Both UNION branches are rewritten (a top-level set-op is never visited by
-    // the shallow transform_statement pass at all).
+    // The first branch's LIMIT becomes TOP; the trailing LIMIT limits the whole
+    // UNION, which T-SQL spells OFFSET … FETCH after an ORDER BY.
     validate_with_dialect(
         "SELECT id FROM t LIMIT 5 UNION SELECT id FROM u LIMIT 5",
-        "SELECT TOP 5 id FROM t UNION SELECT TOP 5 id FROM u",
+        "SELECT TOP 5 id FROM t UNION SELECT id FROM u ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -4536,9 +4536,11 @@ fn cr031_nested_orderby_no_limit_preserved_oracle() {
 
 #[test]
 fn cr031_setop_branch_orderby_stripped_tsql() {
+    // The first branch's no-op ORDER BY is dropped; the trailing one sorts the
+    // whole UNION and is kept.
     validate_with_dialect(
         "SELECT id FROM t ORDER BY id UNION SELECT id FROM u ORDER BY id",
-        "SELECT id FROM t UNION SELECT id FROM u",
+        "SELECT id FROM t UNION SELECT id FROM u ORDER BY id",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -5788,5 +5790,1393 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
             Dialect::Mysql,
             Dialect::Sqlite,
         );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SQLite function availability: CURRENT_TIMESTAMP and GREATEST/LEAST
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `NOW()`, and `sqlite3` rejects it (`no such function: NOW`).
+/// The bare `CURRENT_TIMESTAMP` keyword is what it has. It also has no scalar
+/// `GREATEST`/`LEAST`: its `MAX`/`MIN` take several arguments but return NULL
+/// if any is NULL, so the COALESCE rotation restores the NULL-skipping those
+/// functions promise (Python sqlglot's rewrite).
+#[test]
+fn sqlite_current_timestamp_and_extremes() {
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT CURRENT_TIMESTAMP",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // The other targets that had `NOW()` keep it.
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT NOW()",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT MAX(COALESCE(a, b), COALESCE(b, a))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a, b, c)",
+        "SELECT MAX(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a, b, c)",
+        "SELECT MIN(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // A target that has the functions keeps them.
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT GREATEST(a, b)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// POSITION / STRPOS: each target's function and argument order
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)` are one
+/// operation with the arguments in opposite orders, and the targets disagree on
+/// both the name and the order: MySQL `LOCATE(needle, haystack)`, SQLite,
+/// BigQuery, Hive `INSTR(haystack, needle)`, T-SQL/Snowflake
+/// `CHARINDEX(needle, haystack)`, PostgreSQL `POSITION(… IN …)`, DuckDB/Trino
+/// `STRPOS`. 0.12.0 passed the `POSITION(… IN …)` form through as
+/// `CHARINDEX('a' IN (s))` on T-SQL — invalid — and `STRPOS` unchanged to every
+/// target.
+#[test]
+fn position_and_strpos_map_to_each_target() {
+    // The standard `POSITION(needle IN haystack)` form.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT POSITION('a' IN s)", expected, Dialect::Ansi, target);
+    }
+
+    // The flat two-argument spelling is the same call.
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT LOCATE('a', s)",
+        Dialect::Postgres,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT POSITION(s, 'a')",
+        Dialect::ClickHouse,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::ClickHouse,
+        Dialect::Tsql,
+    );
+
+    // `STRPOS` takes the haystack first and maps to the same functions.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT STRPOS(s, 'a')", expected, Dialect::Postgres, target);
+    }
+}
+
+// EXTRACT on SQLite and MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `EXTRACT`; the fields come from `STRFTIME`, whose result is
+/// text, so each is cast to an integer. Quarter has no code and is
+/// `(month + 2) / 3`; `%w` is Sunday-based 0–6 (the numbering `DOW` promises)
+/// and `%j` is the one-based day of year. MySQL has `EXTRACT` but not its
+/// `DAYOFWEEK`/`DAYOFYEAR` fields.
+#[test]
+fn extract_on_sqlite_and_mysql() {
+    for (field, expected) in [
+        ("YEAR", "SELECT CAST(STRFTIME('%Y', ts) AS INTEGER)"),
+        (
+            "QUARTER",
+            "SELECT CAST((CAST(STRFTIME('%m', ts) AS INTEGER) + 2) / 3 AS INTEGER)",
+        ),
+        ("MONTH", "SELECT CAST(STRFTIME('%m', ts) AS INTEGER)"),
+        ("DAY", "SELECT CAST(STRFTIME('%d', ts) AS INTEGER)"),
+        ("DOW", "SELECT CAST(STRFTIME('%w', ts) AS INTEGER)"),
+        ("DOY", "SELECT CAST(STRFTIME('%j', ts) AS INTEGER)"),
+        ("HOUR", "SELECT CAST(STRFTIME('%H', ts) AS INTEGER)"),
+        ("MINUTE", "SELECT CAST(STRFTIME('%M', ts) AS INTEGER)"),
+        ("SECOND", "SELECT CAST(STRFTIME('%f', ts) AS REAL)"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT EXTRACT({field} FROM ts)"),
+            expected,
+            Dialect::Ansi,
+            Dialect::Sqlite,
+        );
+    }
+
+    // A typed literal is unwrapped: SQLite's CAST(… AS DATE) is not a date
+    // value, so STRFTIME would not read it as text.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-01-31 12:34:56')",
+        "SELECT CAST(STRFTIME('%Y', '2024-01-31 12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(HOUR FROM TIME '12:34:56')",
+        "SELECT CAST(STRFTIME('%H', '12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(SECOND FROM TIMESTAMP '2024-01-31 12:34:56.789')",
+        "SELECT CAST(STRFTIME('%f', '2024-01-31 12:34:56.789') AS REAL)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // Week is ISO-8601: the week number of the Thursday of that week, since
+    // STRFTIME has no ISO week code.
+    validate_with_dialect(
+        "SELECT EXTRACT(WEEK FROM ts)",
+        "SELECT CAST((CAST(STRFTIME('%j', DATE(ts, (3 - ((CAST(STRFTIME('%w', ts) AS INTEGER) + 6) % 7)) || ' days')) AS INTEGER) + 6) / 7 AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // MySQL: the two fields EXTRACT does not have.
+    validate_with_dialect(
+        "SELECT EXTRACT(DOW FROM ts)",
+        "SELECT (DAYOFWEEK(ts) - 1)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(DOY FROM ts)",
+        "SELECT DAYOFYEAR(ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // The units MySQL's EXTRACT does have keep the native form.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+}
+
+// DOW/DOY numbering across targets
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DOW` is 0=Sunday..6=Saturday and `DOY` is 1-based. Not every target agrees
+/// on either the numbering or the field name: Trino's DOW is Monday-based
+/// (1..7), Spark's is Sunday-based but 1..7, BigQuery has no `DOW`/`DOY` field
+/// (it has `DAYOFWEEK`/`DAYOFYEAR`), and Snowflake spells both through
+/// `DATE_PART`. The generic `EXTRACT(DOW …)` was invalid on BigQuery/Snowflake
+/// and off by one on Trino/Spark.
+#[test]
+fn extract_day_of_week_numbering() {
+    for (target, expected) in [
+        (Dialect::Trino, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Presto, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Spark, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::Databricks, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::BigQuery, "SELECT (EXTRACT(DAYOFWEEK FROM ts) - 1)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFWEEK, ts)"),
+        (Dialect::DuckDb, "SELECT EXTRACT(DOW FROM ts)"),
+        (Dialect::Postgres, "SELECT EXTRACT(DOW FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOW FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    for (target, expected) in [
+        (Dialect::BigQuery, "SELECT EXTRACT(DAYOFYEAR FROM ts)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFYEAR, ts)"),
+        (Dialect::Trino, "SELECT EXTRACT(DOY FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOY FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    // Units both targets spell natively are untouched.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Snowflake,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A postfix cast needs the `CAST(…)` spelling for a non-primary operand
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// On the PostgreSQL family a cast is written `expr::TYPE`. `::` binds tighter
+/// than every operator, so an operand that is an operator form must go through
+/// `CAST(…)` — otherwise `CAST(a + b AS DATE)` went out as `a + b::DATE`, which
+/// casts `b` and leaves the addition alone, and `CAST(DATE_ADD(d, INTERVAL 3
+/// DAY) AS DATE)` became `d + INTERVAL '3 DAY'::DATE` (PGlite: "cannot cast type
+/// interval to date").
+#[test]
+fn test_postfix_cast_of_non_primary_operand() {
+    // Operator forms use the `CAST(…)` spelling.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(-x AS DATE)",
+        "SELECT CAST(-x AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(x IS NULL AS DATE)",
+        "SELECT CAST(x IS NULL AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // Date arithmetic renders as `x + INTERVAL …` there, so it is one too.
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Redshift,
+    );
+
+    // A primary keeps the postfix spelling, as before.
+    validate_with_dialect(
+        "SELECT CAST(a AS DATE)",
+        "SELECT a::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(COALESCE(a, b) AS DATE)",
+        "SELECT COALESCE(a, b)::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(CAST(a AS TEXT) AS DATE)",
+        "SELECT a::TEXT::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // Non-arithmetic operators bind looser than `::` too.
+    validate_with_dialect(
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INTEGER)",
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INT)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+
+    // The other targets already use `CAST(…)` and are unchanged.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date and timestamp arithmetic on the Hive family
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Spark/Hive `date_add(start, days)` counts whole days and returns a date, so
+/// it cannot carry a timestamp addition: `DATE_ADD(ts, 3)` drops the time, and
+/// `DATE_ADD(ts, INTERVAL 4 HOUR)` is not Hive at all.
+///
+/// - Spark/Databricks use `timestampadd` for a timestamp: it keeps the time of
+///   day, takes an expression amount, and clamps the day of month like MySQL.
+///   A date keeps `date_add` for days and uses `add_months` (which clamps since
+///   Spark 3) for the calendar units.
+/// - Hive uses interval arithmetic, which keeps a timestamp a timestamp, keeps a
+///   date a date for the year-month units, and clamps like MySQL; its
+///   `add_months` would move a month end to a month end and return a string.
+/// - The source `date_add(start, days)` itself returns a date whatever the
+///   operand, so it is kept as is.
+#[test]
+fn hive_family_date_and_timestamp_arithmetic() {
+    // Spark/Databricks: a timestamp goes through `timestampadd`.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        Dialect::Mysql,
+        Dialect::Databricks,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
+    );
+    // Subtraction negates the amount once.
+    validate_with_dialect(
+        "SELECT DATE_SUB(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 2 HOUR)",
+        "SELECT TIMESTAMPADD(HOUR, -(2), TIMESTAMP '2024-01-10 12:00:00')",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    // A function call cannot be regrouped by the operator around it.
+    validate_with_dialect(
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
+    );
+    // An inner timestamp addition makes the outer one a timestamp too.
+    validate_with_dialect(
+        "SELECT DATE_ADD(DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 1 HOUR), INTERVAL 1 MONTH)",
+        "SELECT TIMESTAMPADD(MONTH, 1, TIMESTAMPADD(HOUR, 1, TIMESTAMP '2024-01-10 12:00:00'))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+
+    // Spark/Databricks: a date keeps the date type.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE_SUB(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 WEEK)",
+        "SELECT DATE_ADD(d, (1 * 7))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, 1)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, -(1))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 QUARTER)",
+        "SELECT ADD_MONTHS(d, (1 * 3))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 YEAR)",
+        "SELECT ADD_MONTHS(d, -(1 * 12))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    // A compound amount is grouped before it is scaled.
+    validate_with_dialect(
+        "SELECT DATEADD(WEEK, n + 1, d)",
+        "SELECT DATE_ADD(d, ((n + 1) * 7))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATEADD(YEAR, n + 1, d)",
+        "SELECT ADD_MONTHS(d, ((n + 1) * 12))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+
+    // Hive: interval arithmetic for a timestamp and for the calendar units.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT ts + INTERVAL '4' HOUR",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, n, ts)",
+        "SELECT ts + INTERVAL (n) DAY",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(DATE '2024-04-30', INTERVAL 1 MONTH)",
+        "SELECT DATE '2024-04-30' + INTERVAL '1' MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL n + 1 QUARTER)",
+        "SELECT d - INTERVAL ((n + 1) * 3) MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - (start_ts + INTERVAL '1' HOUR)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive: whole days on a date keep `date_add`.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive intervals have no sub-second unit: refuse rather than guess.
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPADD(MICROSECOND, 4, ts)",
+            Dialect::Mysql,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+
+    // The source `date_add(start, days)` returns a date whatever the operand.
+    for dialect in [Dialect::Hive, Dialect::Spark, Dialect::Databricks] {
+        validate_with_dialect(
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            dialect,
+            dialect,
+        );
+    }
+}
+
+/// On the targets that write date arithmetic as `x ± INTERVAL …`, an enclosing
+/// operator must not regroup it: `end_ts - start_ts + INTERVAL '1 HOUR'` adds
+/// the hour to the difference instead of subtracting it.
+#[test]
+fn infix_date_arithmetic_keeps_its_grouping() {
+    for dialect in [Dialect::Postgres, Dialect::DuckDb] {
+        validate_with_dialect(
+            "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+            "SELECT end_ts - (start_ts + INTERVAL '1 HOUR')",
+            Dialect::Mysql,
+            dialect,
+        );
+        validate_with_dialect(
+            "SELECT 2 * DATE_ADD(d, INTERVAL 1 DAY)",
+            "SELECT 2 * (d + INTERVAL '1 DAY')",
+            Dialect::Mysql,
+            dialect,
+        );
+        // A left operand of `+`/`-` already groups correctly.
+        validate_with_dialect(
+            "SELECT DATE_ADD(d, INTERVAL 1 DAY) - x",
+            "SELECT d + INTERVAL '1 DAY' - x",
+            Dialect::Mysql,
+            dialect,
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date formatting, parsing and truncation per target
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DATE_FORMAT` and `STR_TO_DATE` were passed to SQLite and DuckDB with
+/// PostgreSQL spellings (`TO_CHAR`, `TO_TIMESTAMP`), which neither has; BigQuery
+/// takes the format first. `DATE_TRUNC` was passed to MySQL and SQLite, which
+/// have no such function, and BigQuery takes the part as an unquoted second
+/// argument.
+#[test]
+fn date_format_and_parse_per_target() {
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRFTIME('%Y-%m-%d %H:%M:%S', ts)",
+        Dialect::Mysql,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRFTIME(ts, '%Y-%m-%d %H:%M:%S')",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S', ts)",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+    validate_with_dialect(
+        "SELECT DATE_FORMAT(ts, '%Y-%m-%d %H:%i:%s')",
+        "SELECT TO_CHAR(ts, 'YYYY-MM-DD HH24:MI:SS')",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT STRPTIME('2024-01-31 10:20:30', '%Y-%m-%d %H:%M:%S')",
+        Dialect::Mysql,
+        Dialect::DuckDb,
+    );
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', '2024-01-31 10:20:30')",
+        Dialect::Mysql,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT STR_TO_DATE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        "SELECT DATE_PARSE('2024-01-31 10:20:30', '%Y-%m-%d %H:%i:%s')",
+        Dialect::Mysql,
+        Dialect::Trino,
+    );
+
+    // Neither SQLite nor T-SQL has a format-driven parser.
+    for target in [Dialect::Sqlite, Dialect::Tsql] {
+        assert!(matches!(
+            transpile(
+                "SELECT STR_TO_DATE('2024-01-31', '%Y-%m-%d')",
+                Dialect::Mysql,
+                target
+            ),
+            Err(SqlglotError::UnsupportedDialectFeature(_))
+        ));
+    }
+}
+
+#[test]
+fn date_trunc_per_target() {
+    // MySQL has no DATE_TRUNC: calendar rewrites for the date units, formatting
+    // for the time units.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT CAST(DATE_FORMAT(d, '%Y-%m-01') AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('quarter', d)",
+        "SELECT CAST(DATE_ADD(MAKEDATE(YEAR(d), 1), INTERVAL (QUARTER(d) - 1) * 3 MONTH) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT CAST(DATE_SUB(DATE(d), INTERVAL WEEKDAY(d) DAY) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT CAST(DATE_FORMAT(ts, '%Y-%m-%d %H:00:00') AS DATETIME)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+
+    // SQLite assembles the result from DATE/DATETIME modifiers.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE(d, 'start of month')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('quarter', d)",
+        "SELECT DATE(d, 'start of month', '-' || ((CAST(STRFTIME('%m', d) AS INTEGER) - 1) % 3) || ' months')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATE(d, 'start of day', '-' || ((CAST(STRFTIME('%w', d) AS INTEGER) + 6) % 7) || ' days')",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT STRFTIME('%Y-%m-%d %H:00:00', ts)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // BigQuery: the part is an unquoted second argument and ISO week is
+    // ISOWEEK; DATE_TRUNC takes DATE, DATETIME and TIMESTAMP operands alike.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE_TRUNC(d, MONTH)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATE_TRUNC(d, ISOWEEK)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', ts)",
+        "SELECT DATE_TRUNC(ts, HOUR)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', CAST(ts AS TIMESTAMP))",
+        "SELECT DATE_TRUNC(CAST(ts AS TIMESTAMP), MONTH)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+
+    // Targets that already had a native form are untouched.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE_TRUNC('MONTH', d)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATETRUNC(MONTH, d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    // A week is ISO-8601 here, and plain T-SQL `week` is not.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('week', d)",
+        "SELECT DATETRUNC(ISO_WEEK, d)",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+
+    // Hive has no DATE_TRUNC (its `trunc` takes a date only and no timestamp).
+    assert!(matches!(
+        transpile(
+            "SELECT DATE_TRUNC('month', d)",
+            Dialect::Ansi,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+}
+
+/// The native spellings read back as the same typed functions, so a same-dialect
+/// transpile is unchanged and the format is converted across dialects.
+#[test]
+fn date_format_and_parse_read_back() {
+    for sql in [
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d', ts)",
+        "SELECT PARSE_TIMESTAMP('%Y-%m-%d', s)",
+        // Time zone argument and DATETIME formatting have no typed form.
+        "SELECT FORMAT_TIMESTAMP('%Y', ts, 'UTC')",
+        "SELECT FORMAT_DATETIME('%Y', dt)",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::BigQuery, Dialect::BigQuery);
+    }
+    validate_with_dialect(
+        "SELECT FORMAT_TIMESTAMP('%Y-%m-%d', ts)",
+        "SELECT TO_CHAR(ts, 'YYYY-MM-DD')",
+        Dialect::BigQuery,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT PARSE_TIMESTAMP('%Y-%m-%d', s)",
+        "SELECT TO_TIMESTAMP(s, 'YYYY-MM-DD')",
+        Dialect::BigQuery,
+        Dialect::Postgres,
+    );
+
+    // Trino's format_datetime reads Java patterns, unlike its date_format.
+    validate_with_dialect(
+        "SELECT FORMAT_DATETIME(ts, 'yyyy-MM-dd')",
+        "SELECT FORMAT_DATETIME(ts, 'yyyy-MM-dd')",
+        Dialect::Trino,
+        Dialect::Trino,
+    );
+    validate_with_dialect(
+        "SELECT DATE_PARSE(s, '%Y-%m-%d')",
+        "SELECT TO_TIMESTAMP(s, 'YYYY-MM-DD')",
+        Dialect::Trino,
+        Dialect::Postgres,
+    );
+
+    // DuckDB's strftime takes either order; strptime is value first.
+    for sql in [
+        "SELECT STRFTIME(ts, '%Y-%m-%d')",
+        "SELECT STRFTIME('%Y-%m-%d', ts)",
+    ] {
+        validate_with_dialect(
+            sql,
+            "SELECT TO_CHAR(ts, 'YYYY-MM-DD')",
+            Dialect::DuckDb,
+            Dialect::Postgres,
+        );
+    }
+    validate_with_dialect(
+        "SELECT STRPTIME(s, '%Y-%m-%d')",
+        "SELECT STR_TO_DATE(s, '%Y-%m-%d')",
+        Dialect::DuckDb,
+        Dialect::Mysql,
+    );
+
+    // SQLite has no DATE literal syntax; the date functions read the string.
+    validate_with_dialect(
+        "SELECT TO_CHAR(DATE '2024-05-15', 'YYYY-MM-DD')",
+        "SELECT STRFTIME('%Y-%m-%d', '2024-05-15')",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+}
+
+#[test]
+fn date_trunc_dialect_spellings() {
+    // BigQuery: the part reads back from the second argument. Its `WEEK` starts
+    // on Sunday and is not the ISO week, so it is left as written.
+    for sql in [
+        "SELECT DATE_TRUNC(d, MONTH)",
+        "SELECT DATE_TRUNC(d, WEEK)",
+        "SELECT DATE_TRUNC(ts, DAY, 'America/New_York')",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::BigQuery, Dialect::BigQuery);
+    }
+    validate_with_dialect(
+        "SELECT DATE_TRUNC(d, ISOWEEK)",
+        "SELECT DATE_TRUNC('WEEK', d)",
+        Dialect::BigQuery,
+        Dialect::Postgres,
+    );
+
+    // T-SQL: plain `week` follows DATEFIRST and is left as written; ISO_WEEK
+    // and the abbreviations are typed.
+    validate_with_dialect(
+        "SELECT DATETRUNC(week, d)",
+        "SELECT DATETRUNC(week, d)",
+        Dialect::Tsql,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT DATETRUNC(iso_week, d)",
+        "SELECT DATE_TRUNC('WEEK', d)",
+        Dialect::Tsql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT DATETRUNC(mm, d)",
+        "SELECT DATE_TRUNC('MONTH', d)",
+        Dialect::Tsql,
+        Dialect::Postgres,
+    );
+
+    // StarRocks and SingleStore have a native DATE_TRUNC; Doris takes the
+    // value first in every release.
+    for target in [Dialect::StarRocks, Dialect::SingleStore] {
+        validate_with_dialect(
+            "SELECT DATE_TRUNC('month', d)",
+            "SELECT DATE_TRUNC('MONTH', d)",
+            Dialect::Postgres,
+            target,
+        );
+    }
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', d)",
+        "SELECT DATE_TRUNC(d, 'MONTH')",
+        Dialect::Postgres,
+        Dialect::Doris,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC(d, 'month')",
+        "SELECT DATE_TRUNC('MONTH', d)",
+        Dialect::Doris,
+        Dialect::Postgres,
+    );
+
+    // SQLite has no DATE/TIMESTAMP literal syntax; the modifiers read the string.
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('month', DATE '2024-05-15')",
+        "SELECT DATE('2024-05-15', 'start of month')",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT DATE_TRUNC('hour', CAST('2024-05-15 10:20:30' AS TIMESTAMP))",
+        "SELECT STRFTIME('%Y-%m-%d %H:00:00', '2024-05-15 10:20:30')",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// NULLS FIRST/LAST on targets without the clause, and FULL OUTER JOIN on MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// MySQL and T-SQL have no `NULLS FIRST`/`NULLS LAST` clause and sort NULLs as
+/// the smallest value, so both received SQL they reject. A leading `CASE` key
+/// puts the NULLs where the clause asks; the window and aggregate `ORDER BY`
+/// use the same spelling. When the requested placement is already the
+/// target's default, the clause is simply dropped.
+#[test]
+fn order_nulls_first_last_emulation() {
+    for (target, expected) in [
+        (
+            Dialect::Mysql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Tsql,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+        (
+            Dialect::Fabric,
+            "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+        ),
+    ] {
+        validate_with_dialect(
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a DESC NULLS FIRST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 0 ELSE 1 END, a DESC",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // NULL-smallest already places NULLs this way.
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT a FROM t ORDER BY a",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY a DESC NULLS LAST",
+        "SELECT a FROM t ORDER BY a DESC",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT ROW_NUMBER() OVER (ORDER BY a NULLS LAST) FROM t",
+        "SELECT ROW_NUMBER() OVER (ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a) FROM t",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT GROUP_CONCAT(a ORDER BY a NULLS LAST) FROM t",
+        "SELECT GROUP_CONCAT(a ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a) FROM t",
+        Dialect::Mysql,
+        Dialect::Mysql,
+    );
+    // A never-NULL key needs no CASE key, and evaluating RAND() twice would
+    // not sort by the same value.
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY RAND() NULLS LAST",
+        "SELECT a FROM t ORDER BY RAND()",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+
+    // Targets with the clause are unchanged.
+    for target in [
+        Dialect::Postgres,
+        Dialect::DuckDb,
+        Dialect::Doris,
+        Dialect::StarRocks,
+        Dialect::SingleStore,
+    ] {
+        validate_with_dialect(
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            "SELECT a FROM t ORDER BY a NULLS LAST",
+            Dialect::Ansi,
+            target,
+        );
+    }
+}
+
+/// Inside the `CASE` key a position would be a constant and T-SQL rejects an
+/// alias, so both are tested through the select-list expression they name.
+#[test]
+fn order_nulls_emulation_resolves_positions_and_aliases() {
+    validate_with_dialect(
+        "SELECT a FROM t ORDER BY 1 NULLS LAST",
+        "SELECT a FROM t ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, 1",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT a, b FROM t ORDER BY 2 DESC NULLS FIRST",
+        "SELECT a, b FROM t ORDER BY CASE WHEN b IS NULL THEN 0 ELSE 1 END, 2 DESC",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a + 1 AS x FROM t ORDER BY x NULLS LAST",
+        "SELECT a + 1 AS x FROM t ORDER BY CASE WHEN a + 1 IS NULL THEN 1 ELSE 0 END, x",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+}
+
+/// Placements that cannot be emulated are refused by checked transpilation
+/// instead of producing SQL that sorts differently or does not parse.
+#[test]
+fn order_nulls_emulation_refusals() {
+    for (sql, target) in [
+        // The position names no select-list expression.
+        ("SELECT * FROM t ORDER BY 1 NULLS LAST", Dialect::Mysql),
+        ("SELECT a FROM t ORDER BY 3 NULLS LAST", Dialect::Mysql),
+        // A position over a set-operation result or inside an aggregate.
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY 1 NULLS LAST",
+            Dialect::Mysql,
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY 1 NULLS LAST) FROM t",
+            Dialect::Mysql,
+        ),
+        // T-SQL requires every ORDER BY key of a SELECT DISTINCT in the select list.
+        (
+            "SELECT DISTINCT a FROM t ORDER BY a NULLS LAST",
+            Dialect::Tsql,
+        ),
+    ] {
+        let read = if sql.contains("GROUP_CONCAT") {
+            Dialect::Mysql
+        } else {
+            Dialect::Ansi
+        };
+        assert!(
+            matches!(
+                transpile(sql, read, target),
+                Err(SqlglotError::UnsupportedDialectFeature(_))
+            ),
+            "{sql} -> {target:?}"
+        );
+    }
+    // No CASE key is needed here, so nothing is refused.
+    validate_with_dialect(
+        "SELECT DISTINCT a FROM t ORDER BY a NULLS FIRST",
+        "SELECT DISTINCT a FROM t ORDER BY a",
+        Dialect::Ansi,
+        Dialect::Tsql,
+    );
+}
+
+/// MySQL has no FULL OUTER JOIN. The emulation needs a NOT NULL column to test
+/// the anti-join side, which the statement alone does not determine, so checked
+/// transpilation refuses instead of writing a join MySQL cannot parse.
+#[test]
+fn full_outer_join_refused_on_mysql() {
+    assert!(matches!(
+        transpile(
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            Dialect::Ansi,
+            Dialect::Mysql
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+    // Targets that have the join keep it, including the MySQL-compatible ones.
+    for target in [
+        Dialect::Postgres,
+        Dialect::Tsql,
+        Dialect::Doris,
+        Dialect::StarRocks,
+        Dialect::SingleStore,
+    ] {
+        validate_with_dialect(
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            "SELECT * FROM a FULL JOIN b ON a.id = b.id",
+            Dialect::Ansi,
+            target,
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Set-operation ORDER BY / LIMIT, and STRING_AGG ordering
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn set_operation(sql: &str, dialect: Dialect) -> sqlglot_rust::ast::SetOperationStatement {
+    match parse(sql, dialect).unwrap() {
+        Statement::SetOperation(sop) => sop,
+        other => panic!("expected a set operation for {sql}, got {other:?}"),
+    }
+}
+
+/// A trailing ORDER BY / LIMIT sorts and limits the whole set operation, not
+/// its last branch.
+#[test]
+fn set_operation_trailing_clauses_apply_to_whole_result() {
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 1",
+        Dialect::Postgres,
+    );
+    assert_eq!(sop.order_by.len(), 1);
+    assert!(sop.limit.is_some() && sop.offset.is_some());
+    let Statement::Select(right) = sop.right.as_ref() else {
+        panic!("expected a SELECT branch");
+    };
+    assert!(right.order_by.is_empty() && right.limit.is_none() && right.offset.is_none());
+
+    // FETCH FIRST n ROWS ONLY is the same limit.
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        Dialect::Postgres,
+    );
+    assert!(sop.limit.is_some());
+
+    // A parenthesised branch keeps its own clauses.
+    let sop = set_operation(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        Dialect::Postgres,
+    );
+    assert!(sop.order_by.is_empty() && sop.limit.is_none());
+    let Statement::Select(right) = sop.right.as_ref() else {
+        panic!("expected a SELECT branch");
+    };
+    assert_eq!(right.order_by.len(), 1);
+    assert!(right.limit.is_some());
+}
+
+/// UNION and EXCEPT chain left to right; INTERSECT binds tighter.
+#[test]
+fn set_operation_chains_follow_standard_precedence() {
+    let sop = set_operation(
+        "SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM v",
+        Dialect::Ansi,
+    );
+    assert!(matches!(sop.left.as_ref(), Statement::SetOperation(_)));
+    assert!(matches!(sop.right.as_ref(), Statement::Select(_)));
+
+    let sop = set_operation(
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        Dialect::Ansi,
+    );
+    assert!(matches!(sop.left.as_ref(), Statement::Select(_)));
+    assert!(matches!(
+        sop.right.as_ref(),
+        Statement::SetOperation(inner) if inner.op == sqlglot_rust::ast::SetOperationType::Intersect
+    ));
+}
+
+/// Targets without LIMIT get OFFSET … FETCH on the set operation; T-SQL also
+/// needs an ORDER BY and an OFFSET before FETCH.
+#[test]
+fn set_operation_limit_lowering() {
+    for (sql, target, expected) in [
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION ALL SELECT a FROM u LIMIT 3",
+            Dialect::Fabric,
+            "SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 5",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 5 ROWS FETCH NEXT 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+            Dialect::Oracle,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3 OFFSET 5",
+            Dialect::Oracle,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a OFFSET 5 ROWS FETCH FIRST 3 ROWS ONLY",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a",
+            Dialect::Tsql,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a FETCH FIRST 3 ROWS ONLY",
+            Dialect::Postgres,
+            "SELECT a FROM t UNION SELECT a FROM u ORDER BY a LIMIT 3",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::Postgres, target);
+    }
+}
+
+/// Operands that carry their own ORDER BY / LIMIT, or a looser set operation,
+/// keep their grouping. SQLite cannot parenthesise an operand and gives every
+/// operator the same precedence, so it groups through a derived table.
+#[test]
+fn set_operation_operands_keep_their_grouping() {
+    for sql in [
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "(SELECT a FROM t ORDER BY a LIMIT 1) UNION SELECT a FROM u",
+        "SELECT a FROM t UNION (SELECT a FROM u UNION ALL SELECT a FROM v)",
+        "(SELECT a FROM t UNION SELECT a FROM u) INTERSECT SELECT a FROM v",
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        "SELECT a FROM t EXCEPT SELECT a FROM u EXCEPT SELECT a FROM v",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::Postgres, Dialect::Postgres);
+    }
+    validate_with_dialect(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "SELECT a FROM t UNION (SELECT TOP 1 a FROM u ORDER BY a)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t UNION (SELECT a FROM u ORDER BY a LIMIT 1)",
+        "SELECT a FROM t UNION SELECT * FROM (SELECT a FROM u ORDER BY a LIMIT 1)",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT a FROM t UNION SELECT a FROM u INTERSECT SELECT a FROM v",
+        "SELECT a FROM t UNION SELECT * FROM (SELECT a FROM u INTERSECT SELECT a FROM v)",
+        Dialect::Postgres,
+        Dialect::Sqlite,
+    );
+}
+
+/// STRING_AGG orders its input inside the argument list, except on T-SQL,
+/// which only accepts WITHIN GROUP and has no STRING_AGG(DISTINCT …).
+#[test]
+fn string_agg_order_by_placement() {
+    for (sql, read, write, expected) in [
+        (
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+            Dialect::Postgres,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',' ORDER BY a DESC) FROM t",
+            Dialect::Postgres,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY a DESC SEPARATOR ';') FROM t",
+            Dialect::Mysql,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ';') WITHIN GROUP (ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT GROUP_CONCAT(a ORDER BY a DESC SEPARATOR ';') FROM t",
+            Dialect::Mysql,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ';' ORDER BY a DESC) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            Dialect::Tsql,
+            Dialect::Tsql,
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT STRING_AGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            Dialect::Tsql,
+            Dialect::Postgres,
+            "SELECT STRING_AGG(a, ',' ORDER BY a) FROM t",
+        ),
+        (
+            "SELECT ARRAY_AGG(a ORDER BY a) FROM t",
+            Dialect::Postgres,
+            Dialect::Postgres,
+            "SELECT ARRAY_AGG(a ORDER BY a) FROM t",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, read, write);
+    }
+    for (sql, read) in [
+        (
+            "SELECT STRING_AGG(DISTINCT a, ',' ORDER BY a) FROM t",
+            Dialect::Postgres,
+        ),
+        ("SELECT GROUP_CONCAT(DISTINCT a) FROM t", Dialect::Mysql),
+    ] {
+        assert!(
+            matches!(
+                transpile(sql, read, Dialect::Tsql),
+                Err(SqlglotError::UnsupportedDialectFeature(_))
+            ),
+            "{sql}"
+        );
+    }
+    // A Spark table argument's PARTITION BY / ORDER BY is still accepted.
+    for sql in [
+        "SELECT my_udtf(TABLE(t) PARTITION BY a ORDER BY b)",
+        "SELECT my_udtf(TABLE(t) ORDER BY b)",
+    ] {
+        validate_with_dialect(
+            sql,
+            "SELECT my_udtf(TABLE(t))",
+            Dialect::Spark,
+            Dialect::Spark,
+        );
+    }
+}
+
+/// `MINUS` (Oracle, Snowflake, Spark, …) is EXCEPT. It is not reserved, so it
+/// is the operator only when a query follows; otherwise it is still a name.
+#[test]
+fn minus_set_operator() {
+    for (sql, read, write, expected) in [
+        (
+            "SELECT a FROM t MINUS SELECT a FROM u",
+            Dialect::Oracle,
+            Dialect::Postgres,
+            "SELECT a FROM t EXCEPT SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t x MINUS SELECT a FROM u ORDER BY a",
+            Dialect::Snowflake,
+            Dialect::Snowflake,
+            "SELECT a FROM t AS x EXCEPT SELECT a FROM u ORDER BY a",
+        ),
+        (
+            "SELECT a FROM t WHERE b = 1 MINUS ALL SELECT a FROM u",
+            Dialect::Spark,
+            Dialect::Spark,
+            "SELECT a FROM t WHERE b = 1 EXCEPT ALL SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t MINUS (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
+            Dialect::Oracle,
+            Dialect::Postgres,
+            "SELECT a FROM t EXCEPT (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
+        ),
+        // Oracle accepts EXCEPT only from 21c, so it gets MINUS.
+        (
+            "SELECT a FROM t MINUS SELECT a FROM u",
+            Dialect::Oracle,
+            Dialect::Oracle,
+            "SELECT a FROM t MINUS SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t EXCEPT SELECT a FROM u",
+            Dialect::Postgres,
+            Dialect::Oracle,
+            "SELECT a FROM t MINUS SELECT a FROM u",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, read, write);
+    }
+
+    // Not followed by a query, `minus` is an alias or a column.
+    for (sql, expected) in [
+        ("SELECT a FROM t minus", "SELECT a FROM t AS minus"),
+        ("SELECT a minus FROM t", "SELECT a AS minus FROM t"),
+        (
+            "SELECT minus FROM t minus WHERE minus.minus > 1",
+            "SELECT minus FROM t AS minus WHERE minus.minus > 1",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::Ansi, Dialect::Ansi);
     }
 }
