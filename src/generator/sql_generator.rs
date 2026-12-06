@@ -1936,6 +1936,17 @@ impl Generator {
     // ══════════════════════════════════════════════════════════════
 
     fn gen_data_type(&mut self, dt: &DataType) {
+        self.gen_data_type_impl(dt, false);
+    }
+
+    /// The target of a `CAST`/`TRY_CAST`, which some engines spell differently
+    /// from the same type in DDL (MySQL `CAST(… AS SIGNED)` but `BIGINT` in a
+    /// column definition; BigQuery drops `NUMERIC` precision in a cast).
+    fn gen_cast_type(&mut self, dt: &DataType) {
+        self.gen_data_type_impl(dt, true);
+    }
+
+    fn gen_data_type_impl(&mut self, dt: &DataType, for_cast: bool) {
         // CR-032 Change 2: Oracle rejects several of the portable spellings below
         // outright — `BIGINT`/`TINYINT`/`TEXT`/`STRING` raise ORA-00902 (invalid
         // datatype), a length-less `VARCHAR` raises ORA-00906 (missing left
@@ -1946,21 +1957,75 @@ impl Generator {
         // already accepts (SMALLINT, INT, REAL, FLOAT, CHAR, NUMBER, BOOLEAN)
         // are deliberately left untouched.
         let is_oracle = matches!(self.dialect, Some(Dialect::Oracle));
+        let is_mysql = matches!(
+            self.dialect,
+            Some(Dialect::Mysql)
+                | Some(Dialect::SingleStore)
+                | Some(Dialect::Doris)
+                | Some(Dialect::StarRocks)
+        );
+        let is_sqlite = matches!(self.dialect, Some(Dialect::Sqlite));
+        let is_bigquery = matches!(self.dialect, Some(Dialect::BigQuery));
+        let is_tsql = matches!(self.dialect, Some(Dialect::Tsql) | Some(Dialect::Fabric));
+        let is_postgres = matches!(
+            self.dialect,
+            Some(
+                Dialect::Postgres | Dialect::Redshift | Dialect::Materialize | Dialect::RisingWave
+            )
+        );
         match dt {
             DataType::TinyInt => self.write(if is_oracle { "NUMBER(3)" } else { "TINYINT" }),
             DataType::SmallInt => self.write("SMALLINT"),
             DataType::Int => self.write("INT"),
-            DataType::BigInt => self.write(if is_oracle { "NUMBER(19)" } else { "BIGINT" }),
+            // These targets spell the language's 64-bit integer their own way:
+            // MySQL/MariaDB cast to SIGNED, SQLite to INTEGER, BigQuery to INT64.
+            DataType::BigInt => self.write(if is_oracle {
+                "NUMBER(19)"
+            } else if is_mysql && for_cast {
+                "SIGNED"
+            } else if is_sqlite {
+                "INTEGER"
+            } else if is_bigquery {
+                "INT64"
+            } else {
+                "BIGINT"
+            }),
             DataType::Float => self.write("FLOAT"),
-            DataType::Double => self.write(if is_oracle { "BINARY_DOUBLE" } else { "DOUBLE" }),
+            // There is no universal DOUBLE: T-SQL's double is FLOAT, SQLite's
+            // only real type is REAL, BigQuery spells it FLOAT64 and the
+            // PostgreSQL family requires the two words.
+            DataType::Double => self.write(if is_oracle {
+                "BINARY_DOUBLE"
+            } else if is_tsql {
+                "FLOAT"
+            } else if is_sqlite {
+                "REAL"
+            } else if is_bigquery {
+                "FLOAT64"
+            } else if is_postgres {
+                "DOUBLE PRECISION"
+            } else {
+                "DOUBLE"
+            }),
             DataType::Real => self.write("REAL"),
             DataType::Decimal { precision, scale } | DataType::Numeric { precision, scale } => {
-                self.write(if matches!(dt, DataType::Numeric { .. }) {
-                    "NUMERIC"
+                // SQLite has no decimal type: REAL is its numeric affinity (the
+                // precision is accepted but only documents the intent). BigQuery's
+                // NUMERIC is parameterless in the common case, and T-SQL spells
+                // the same type NUMERIC.
+                let (name, keep_precision) = if is_sqlite {
+                    ("REAL", true)
+                } else if is_bigquery {
+                    ("NUMERIC", !for_cast)
+                } else if is_tsql {
+                    ("NUMERIC", true)
                 } else {
-                    "DECIMAL"
-                });
-                if let Some(p) = precision {
+                    // MySQL and the PostgreSQL family spell a `NUMERIC` request
+                    // DECIMAL.
+                    ("DECIMAL", true)
+                };
+                self.write(name);
+                if keep_precision && let Some(p) = precision {
                     self.write(&format!("({p}"));
                     if let Some(s) = scale {
                         self.write(&format!(", {s}"));
@@ -2068,7 +2133,19 @@ impl Generator {
                     self.write(&format!("({n})"));
                 }
             }
-            DataType::Boolean => self.write("BOOLEAN"),
+            // Boolean is a real type only on some targets; the others use the
+            // integer that holds the same two values.
+            DataType::Boolean => self.write(if is_tsql {
+                "BIT"
+            } else if is_mysql && for_cast {
+                "SIGNED"
+            } else if is_sqlite {
+                "INTEGER"
+            } else if is_bigquery {
+                "BOOL"
+            } else {
+                "BOOLEAN"
+            }),
             DataType::Date => self.write("DATE"),
             DataType::Time { precision } => {
                 self.write("TIME");
@@ -2106,7 +2183,7 @@ impl Generator {
                 if is_postgres {
                     // PostgreSQL: emit "typename[]"
                     if let Some(inner) = inner {
-                        self.gen_data_type(inner);
+                        self.gen_data_type_impl(inner, for_cast);
                         self.write("[]");
                     } else {
                         self.write("ARRAY");
@@ -2115,16 +2192,16 @@ impl Generator {
                     self.write("ARRAY");
                     if let Some(inner) = inner {
                         self.write("<");
-                        self.gen_data_type(inner);
+                        self.gen_data_type_impl(inner, for_cast);
                         self.write(">");
                     }
                 }
             }
             DataType::Map { key, value } => {
                 self.write("MAP<");
-                self.gen_data_type(key);
+                self.gen_data_type_impl(key, for_cast);
                 self.write(", ");
-                self.gen_data_type(value);
+                self.gen_data_type_impl(value, for_cast);
                 self.write(">");
             }
             DataType::Struct(fields) => {
@@ -2135,7 +2212,7 @@ impl Generator {
                     }
                     self.write(name);
                     self.write(" ");
-                    self.gen_data_type(dt);
+                    self.gen_data_type_impl(dt, for_cast);
                 }
                 self.write(">");
             }
@@ -2145,7 +2222,7 @@ impl Generator {
                     if i > 0 {
                         self.write(", ");
                     }
-                    self.gen_data_type(dt);
+                    self.gen_data_type_impl(dt, for_cast);
                 }
                 self.write(")");
             }
@@ -3059,13 +3136,13 @@ impl Generator {
                     if Self::is_primary(expr) {
                         self.gen_expr(expr);
                         self.write("::");
-                        self.gen_data_type(data_type);
+                        self.gen_cast_type(data_type);
                     } else {
                         self.write_keyword("CAST(");
                         self.gen_expr(expr);
                         self.write(" ");
                         self.write_keyword("AS ");
-                        self.gen_data_type(data_type);
+                        self.gen_cast_type(data_type);
                         self.write(")");
                     }
                 } else {
@@ -3073,7 +3150,7 @@ impl Generator {
                     self.gen_expr(expr);
                     self.write(" ");
                     self.write_keyword("AS ");
-                    self.gen_data_type(data_type);
+                    self.gen_cast_type(data_type);
                     self.write(")");
                 }
             }
@@ -3082,7 +3159,7 @@ impl Generator {
                 self.gen_expr(expr);
                 self.write(" ");
                 self.write_keyword("AS ");
-                self.gen_data_type(data_type);
+                self.gen_cast_type(data_type);
                 self.write(")");
             }
             Expr::Extract { field, expr } => {
