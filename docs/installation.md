@@ -25,7 +25,7 @@ Add `sqlglot-rust` to your project's `Cargo.toml`:
 
 ```toml
 [dependencies]
-sqlglot-rust = "0.13.0"
+sqlglot-rust = "0.13.1"
 ```
 
 Then run:
