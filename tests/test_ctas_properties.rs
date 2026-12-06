@@ -603,6 +603,15 @@ mod integration {
     }
 
     #[test]
+    fn sqlplus_continuation_keeps_the_ctas_structured() {
+        assert_ctas(
+            "CREATE TABLE t AS SELECT 2359-\n, 'AR' FROM dual",
+            "SELECT 2359-\n, 'AR' FROM dual",
+            Dialect::Oracle,
+        );
+    }
+
+    #[test]
     fn unmodeled_syntax_does_not_poison_the_next_ctas() {
         let sql = "CREATE TABLE x WITH (fillfactor = 70) AS SELECT DISTINCT ON (id) id FROM t; CREATE TABLE y WITH (fillfactor = 70) AS SELECT id FROM t WITH NO DATA";
         let statements = sqlglot_rust::parser::parse_statements(sql, Dialect::Postgres).unwrap();

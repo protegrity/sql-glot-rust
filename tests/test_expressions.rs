@@ -3,7 +3,58 @@
 /// Covers AST construction, traversal (walk, find, find_all, transform),
 /// helper methods (find_columns, find_tables, sql()), and equality.
 use sqlglot_rust::ast::{SelectItem, find_columns, find_tables};
-use sqlglot_rust::{Dialect, Expr, Statement, generate, parse};
+use sqlglot_rust::{Dialect, Expr, Statement, generate, parse, parse_expression};
+
+#[test]
+fn standalone_expression_matches_the_dialect_projection() {
+    for (dialect, formula) in [
+        (
+            Dialect::Tsql,
+            "ISNULL([price] * (1.0 - [discount]) * [quantity], 0.0)",
+        ),
+        (Dialect::Fabric, "[net amount] + 1"),
+        (Dialect::Postgres, "COALESCE(t.price, 0)::numeric(12,2)"),
+        (Dialect::Ansi, "CASE WHEN qty > 0 THEN qty ELSE 0 END"),
+        (Dialect::Oracle, "NVL(price, 0) - discount"),
+        (Dialect::Ansi, "'comma, and semicolon; inside a literal'"),
+    ] {
+        let Statement::Select(select) = parse(&format!("SELECT {formula}"), dialect).unwrap()
+        else {
+            panic!("expected projection");
+        };
+        let SelectItem::Expr { expr, .. } = &select.columns[0] else {
+            panic!("expected expression");
+        };
+        assert_eq!(&parse_expression(formula, dialect).unwrap(), expr);
+    }
+}
+
+#[test]
+fn standalone_expression_requires_one_complete_expression() {
+    for (dialect, input) in [
+        (Dialect::Ansi, ""),
+        (Dialect::Ansi, "1 +"),
+        (Dialect::Ansi, "f(1 -)"),
+        (Dialect::Oracle, "2359-"),
+        (Dialect::Ansi, "a, b"),
+        (Dialect::Ansi, "a AS b"),
+        (Dialect::Ansi, "a FROM t"),
+        (Dialect::Ansi, "a;"),
+        (Dialect::Ansi, "a; SELECT b"),
+        (Dialect::Ansi, "a)"),
+        (Dialect::Ansi, "*"),
+        (Dialect::Ansi, "t.*"),
+        (
+            Dialect::Postgres,
+            "id IN (SELECT DISTINCT ON (id) id FROM t)",
+        ),
+    ] {
+        assert!(
+            parse_expression(input, dialect).is_err(),
+            "{dialect:?} {input:?}"
+        );
+    }
+}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // AST traversal helpers
