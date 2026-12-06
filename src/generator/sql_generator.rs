@@ -2122,19 +2122,13 @@ impl Generator {
         }
     }
 
-    /// `EXTRACT` on SQLite.
+    /// A typed date/time/timestamp literal as a SQLite date-function operand.
     ///
-    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, whose
-    /// text result is cast to a number. Seconds use `%f` to preserve fractional
-    /// seconds. `%w` is Sunday-based 0–6, which is the numbering `DOW` promises,
-    /// and `%j` is the one-based day of year. Quarter has no `STRFTIME` code:
-    /// it is `(month + 2) / 3`.
-    ///
-    /// A typed date/time/timestamp literal is unwrapped first: SQLite's
-    /// `CAST(… AS DATE|TIME)` is not a temporal value, so `STRFTIME` on it would
-    /// not read the text.
-    fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
-        let value = match expr {
+    /// SQLite has no `DATE '…'` literal syntax, and its `CAST(… AS DATE|TIME)`
+    /// is not a temporal value (it takes numeric affinity), so the date
+    /// functions would not read the text. The bare string is what they expect.
+    fn sqlite_temporal_operand(expr: &Expr) -> &Expr {
+        match expr {
             Expr::Cast {
                 expr: value,
                 data_type:
@@ -2144,7 +2138,20 @@ impl Generator {
                     | DataType::DateTime,
             } if matches!(value.as_ref(), Expr::StringLiteral(_)) => value.as_ref(),
             other => other,
-        };
+        }
+    }
+
+    /// `EXTRACT` on SQLite.
+    ///
+    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, whose
+    /// text result is cast to a number. Seconds use `%f` to preserve fractional
+    /// seconds. `%w` is Sunday-based 0–6, which is the numbering `DOW` promises,
+    /// and `%j` is the one-based day of year. Quarter has no `STRFTIME` code:
+    /// it is `(month + 2) / 3`.
+    ///
+    /// The operand is unwrapped by [`Self::sqlite_temporal_operand`] first.
+    fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        let value = Self::sqlite_temporal_operand(expr);
         let strftime = |g: &mut Self, code: &str| {
             g.write_keyword("CAST(STRFTIME(");
             g.write("'");
@@ -3677,7 +3684,8 @@ impl Generator {
     ///
     /// MySQL has no `DATE_TRUNC`; each unit is a formatting or calendar
     /// rewrite. Weeks start on Monday (`WEEKDAY` is 0 for Monday) and a quarter
-    /// is three months from January 1st.
+    /// is three months from January 1st. The operand is written more than once,
+    /// so a subquery or non-deterministic operand is evaluated more than once.
     fn gen_mysql_date_trunc(&mut self, unit: &DateTimeField, expr: &Expr) {
         let x = self.render_operand(expr);
         let sql = match unit {
@@ -3717,9 +3725,11 @@ impl Generator {
     ///
     /// SQLite assembles the result from `DATE`/`DATETIME` modifiers; weeks
     /// start on Monday (`%w` is 0 for Sunday) and a quarter backs up
-    /// `(month - 1) % 3` months from the start of the month.
+    /// `(month - 1) % 3` months from the start of the month. The operand is
+    /// unwrapped by [`Self::sqlite_temporal_operand`] and is written more than
+    /// once for a quarter or a week.
     fn gen_sqlite_date_trunc(&mut self, unit: &DateTimeField, expr: &Expr) {
-        let x = self.render_operand(expr);
+        let x = self.render_operand(Self::sqlite_temporal_operand(expr));
         let sql = match unit {
             DateTimeField::Year => format!("DATE({x}, 'start of year')"),
             DateTimeField::Quarter => format!(
@@ -3736,7 +3746,7 @@ impl Generator {
             _ => {
                 self.unsupported.get_or_insert_with(|| {
                     format!(
-                        "DATE_TRUNC({}) has no exact translation for Sqlite",
+                        "DATE_TRUNC({}) has no exact translation for SQLite",
                         Self::datetime_field_name(unit)
                     )
                 });
@@ -3748,46 +3758,33 @@ impl Generator {
 
     /// `DATE_TRUNC` on BigQuery.
     ///
-    /// The date part is the second argument and is not quoted, `WEEK` means the
-    /// ISO week, and a time of day (or a timestamp operand) needs
-    /// `TIMESTAMP_TRUNC` rather than `DATE_TRUNC`.
+    /// The date part is the second argument and is not quoted, and `WEEK` is the
+    /// ISO week (`ISOWEEK`; BigQuery's own `WEEK` starts on Sunday).
+    /// BigQuery's `DATE_TRUNC` accepts a `DATE`, `DATETIME` or `TIMESTAMP` and
+    /// returns the same type, so it serves every operand.
     fn gen_bigquery_date_trunc(&mut self, unit: &DateTimeField, expr: &Expr) {
-        let part = if matches!(unit, DateTimeField::Week) {
-            "ISOWEEK"
-        } else {
-            match unit {
-                DateTimeField::Year => "YEAR",
-                DateTimeField::Quarter => "QUARTER",
-                DateTimeField::Month => "MONTH",
-                DateTimeField::Day => "DAY",
-                DateTimeField::Hour => "HOUR",
-                DateTimeField::Minute => "MINUTE",
-                DateTimeField::Second => "SECOND",
-                _ => Self::datetime_field_name(unit),
+        let part = match unit {
+            DateTimeField::Year => "YEAR",
+            DateTimeField::Quarter => "QUARTER",
+            DateTimeField::Month => "MONTH",
+            DateTimeField::Week => "ISOWEEK",
+            DateTimeField::Day => "DAY",
+            DateTimeField::Hour => "HOUR",
+            DateTimeField::Minute => "MINUTE",
+            DateTimeField::Second => "SECOND",
+            DateTimeField::Millisecond => "MILLISECOND",
+            DateTimeField::Microsecond => "MICROSECOND",
+            _ => {
+                self.unsupported.get_or_insert_with(|| {
+                    format!(
+                        "DATE_TRUNC({}) has no exact translation for BigQuery",
+                        Self::datetime_field_name(unit)
+                    )
+                });
+                Self::datetime_field_name(unit)
             }
         };
-        let timestamp = matches!(
-            unit,
-            DateTimeField::Hour
-                | DateTimeField::Minute
-                | DateTimeField::Second
-                | DateTimeField::Millisecond
-                | DateTimeField::Microsecond
-        ) || matches!(
-            expr,
-            Expr::Cast {
-                data_type: DataType::Timestamp { .. } | DataType::DateTime,
-                ..
-            } | Expr::TypedFunction {
-                func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
-                ..
-            }
-        );
-        self.write_keyword(if timestamp {
-            "TIMESTAMP_TRUNC("
-        } else {
-            "DATE_TRUNC("
-        });
+        self.write_keyword("DATE_TRUNC(");
         self.gen_expr(expr);
         self.write(", ");
         self.write_keyword(part);
@@ -3817,6 +3814,28 @@ impl Generator {
             }
             self.write(")");
         }
+        self.write(")");
+    }
+
+    /// A two-argument date formatting or parsing call. SQLite's `STRFTIME` and
+    /// BigQuery's `FORMAT_TIMESTAMP`/`PARSE_TIMESTAMP` take the format first.
+    fn gen_format_function(
+        &mut self,
+        function: &str,
+        value: &Expr,
+        format: &Expr,
+        format_first: bool,
+    ) {
+        let (first, second) = if format_first {
+            (format, value)
+        } else {
+            (value, format)
+        };
+        self.write_keyword(function);
+        self.write("(");
+        self.gen_expr(first);
+        self.write(", ");
+        self.gen_expr(second);
         self.write(")");
     }
 
@@ -3899,8 +3918,18 @@ impl Generator {
                     self.write(", ");
                     self.gen_expr(expr);
                     self.write(")");
-                } else if is_mysql {
+                } else if matches!(dialect, Some(Dialect::Mysql)) {
+                    // StarRocks, SingleStore and Doris have a native
+                    // `DATE_TRUNC`; only MySQL itself needs the rewrite.
                     self.gen_mysql_date_trunc(unit, expr);
+                } else if matches!(dialect, Some(Dialect::Doris)) {
+                    // Every Doris release accepts `DATE_TRUNC(<datetime>,
+                    // <unit>)`; the unit-first order only arrived in 3.0.5.
+                    self.write_keyword("DATE_TRUNC(");
+                    self.gen_expr(expr);
+                    self.write(", '");
+                    self.gen_datetime_field(unit);
+                    self.write("')");
                 } else if is_sqlite {
                     self.gen_sqlite_date_trunc(unit, expr);
                 } else if is_bigquery {
@@ -3960,7 +3989,7 @@ impl Generator {
                 }
             }
             TypedFunction::StrToTime { expr, format } => {
-                if is_sqlite || is_tsql {
+                let (function, format_first) = if is_sqlite || is_tsql {
                     // Neither SQLite nor T-SQL has a format-driven parser:
                     // SQLite reads ISO strings only, and T-SQL's `PARSE` is
                     // culture-driven. Refuse through checked transpilation
@@ -3971,90 +4000,40 @@ impl Generator {
                             "the format-driven date parser has no exact translation for {target}"
                         )
                     });
-                    self.write_keyword("TO_TIMESTAMP(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("TO_TIMESTAMP", false)
                 } else if matches!(dialect, Some(Dialect::DuckDb)) {
-                    self.write_keyword("STRPTIME(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("STRPTIME", false)
                 } else if is_trino_family {
-                    self.write_keyword("DATE_PARSE(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("DATE_PARSE", false)
                 } else if is_bigquery {
-                    // BigQuery takes the format first.
-                    self.write_keyword("PARSE_TIMESTAMP(");
-                    self.gen_expr(format);
-                    self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
+                    ("PARSE_TIMESTAMP", true)
                 } else if is_mysql {
-                    self.write_keyword("STR_TO_DATE(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("STR_TO_DATE", false)
                 } else {
-                    self.write_keyword("TO_TIMESTAMP(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
-                }
+                    ("TO_TIMESTAMP", false)
+                };
+                self.gen_format_function(function, expr, format, format_first);
             }
             TypedFunction::TimeToStr { expr, format } => {
-                if is_sqlite {
-                    // SQLite's `STRFTIME` takes the format first.
-                    self.write_keyword("STRFTIME(");
-                    self.gen_expr(format);
-                    self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
+                let (function, format_first) = if is_sqlite {
+                    ("STRFTIME", true)
                 } else if matches!(dialect, Some(Dialect::DuckDb)) {
-                    self.write_keyword("STRFTIME(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
-                } else if is_trino_family {
-                    self.write_keyword("DATE_FORMAT(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("STRFTIME", false)
+                } else if is_trino_family || is_mysql || is_hive_family {
+                    ("DATE_FORMAT", false)
                 } else if is_bigquery {
-                    // BigQuery takes the format first.
-                    self.write_keyword("FORMAT_TIMESTAMP(");
-                    self.gen_expr(format);
-                    self.write(", ");
-                    self.gen_expr(expr);
-                    self.write(")");
-                } else if is_mysql || is_hive_family {
-                    self.write_keyword("DATE_FORMAT(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("FORMAT_TIMESTAMP", true)
                 } else if is_tsql {
-                    self.write_keyword("FORMAT(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
+                    ("FORMAT", false)
                 } else {
-                    self.write_keyword("TO_CHAR(");
-                    self.gen_expr(expr);
-                    self.write(", ");
-                    self.gen_expr(format);
-                    self.write(")");
-                }
+                    ("TO_CHAR", false)
+                };
+                let expr = if is_sqlite {
+                    Self::sqlite_temporal_operand(expr)
+                } else {
+                    expr
+                };
+                self.gen_format_function(function, expr, format, format_first);
             }
             TypedFunction::TsOrDsToDate { expr } => {
                 if is_mysql {
