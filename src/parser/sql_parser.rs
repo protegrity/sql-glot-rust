@@ -2087,11 +2087,38 @@ impl Parser {
             TokenType::Union => Some(SetOperationType::Union),
             TokenType::Intersect => Some(SetOperationType::Intersect),
             TokenType::Except => Some(SetOperationType::Except),
-            _ if self.is_name_token() && self.peek().value.eq_ignore_ascii_case("MINUS") => {
-                Some(SetOperationType::Except)
-            }
+            _ if self.at_minus_operator() => Some(SetOperationType::Except),
             _ => None,
         }
+    }
+
+    /// Whether the cursor is at a `MINUS` set operator rather than a name.
+    /// `MINUS` is not reserved, so it counts as the operator only when a query
+    /// follows it: `t MINUS SELECT …` but not `SELECT a minus FROM t`.
+    fn at_minus_operator(&self) -> bool {
+        let token = self.peek();
+        if !(self.is_name_token()
+            && token.quote_char == '\0'
+            && token.value.eq_ignore_ascii_case("MINUS"))
+        {
+            return false;
+        }
+        let token_type = |offset: usize| self.peek_offset(offset).map(|t| &t.token_type);
+        let next = if matches!(token_type(1), Some(TokenType::All | TokenType::Distinct)) {
+            2
+        } else {
+            1
+        };
+        let starts_query = |t: Option<&TokenType>| {
+            matches!(
+                t,
+                Some(TokenType::Select | TokenType::With | TokenType::Values | TokenType::Table)
+            )
+        };
+        starts_query(token_type(next))
+            || (matches!(token_type(next), Some(TokenType::LParen))
+                && (starts_query(token_type(next + 1))
+                    || matches!(token_type(next + 1), Some(TokenType::LParen))))
     }
 
     /// INTERSECT binds tighter than UNION and EXCEPT.
@@ -2501,7 +2528,7 @@ impl Parser {
             return Ok(Some(self.expect_name_with_quote()?));
         }
         // Implicit alias
-        if self.is_name_token() {
+        if self.is_name_token() && !self.at_minus_operator() {
             let peeked_upper = self.peek().value.to_uppercase();
             if !matches!(
                 peeked_upper.as_str(),
