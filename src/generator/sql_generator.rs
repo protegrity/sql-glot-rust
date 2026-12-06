@@ -2009,6 +2009,13 @@ impl Generator {
                 self.gen_expr(needle);
                 self.write(")");
             }
+            ClickHouse => {
+                self.write_keyword("POSITION(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
             _ => {
                 self.write_keyword("POSITION(");
                 self.gen_expr(needle);
@@ -2053,18 +2060,24 @@ impl Generator {
 
     /// `EXTRACT` on SQLite.
     ///
-    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, which
-    /// returns text, so each is cast to an integer. `%w` is Sunday-based 0–6,
-    /// which is the numbering `DOW` promises, and `%j` is the one-based day of
-    /// year. Quarter has no `STRFTIME` code: it is `(month + 2) / 3`.
+    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, whose
+    /// text result is cast to a number. Seconds use `%f` to preserve fractional
+    /// seconds. `%w` is Sunday-based 0–6, which is the numbering `DOW` promises,
+    /// and `%j` is the one-based day of year. Quarter has no `STRFTIME` code:
+    /// it is `(month + 2) / 3`.
     ///
-    /// A typed date/timestamp literal is unwrapped first: SQLite's `CAST(… AS
-    /// DATE)` is not a date value, so `STRFTIME` on it would not read the text.
+    /// A typed date/time/timestamp literal is unwrapped first: SQLite's
+    /// `CAST(… AS DATE|TIME)` is not a temporal value, so `STRFTIME` on it would
+    /// not read the text.
     fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
         let value = match expr {
             Expr::Cast {
                 expr: value,
-                data_type: DataType::Date | DataType::Timestamp { .. } | DataType::DateTime,
+                data_type:
+                    DataType::Date
+                    | DataType::Time { .. }
+                    | DataType::Timestamp { .. }
+                    | DataType::DateTime,
             } if matches!(value.as_ref(), Expr::StringLiteral(_)) => value.as_ref(),
             other => other,
         };
@@ -2086,7 +2099,13 @@ impl Generator {
             DateTimeField::DayOfYear => strftime(self, "%j"),
             DateTimeField::Hour => strftime(self, "%H"),
             DateTimeField::Minute => strftime(self, "%M"),
-            DateTimeField::Second => strftime(self, "%S"),
+            DateTimeField::Second => {
+                self.write_keyword("CAST(STRFTIME('%f', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("REAL");
+                self.write(")");
+            }
             DateTimeField::Quarter => {
                 self.write_keyword("CAST((CAST(STRFTIME('%m', ");
                 self.gen_expr(value);
@@ -4200,7 +4219,9 @@ impl Generator {
                 self.write(")");
             }
             TypedFunction::Greatest { exprs } => {
-                if is_sqlite && exprs.len() > 1 {
+                if is_sqlite && exprs.len() == 1 {
+                    self.gen_expr(&exprs[0]);
+                } else if is_sqlite && exprs.len() > 1 {
                     self.gen_sqlite_extreme("MAX", exprs);
                 } else {
                     self.write_keyword("GREATEST(");
@@ -4209,7 +4230,9 @@ impl Generator {
                 }
             }
             TypedFunction::Least { exprs } => {
-                if is_sqlite && exprs.len() > 1 {
+                if is_sqlite && exprs.len() == 1 {
+                    self.gen_expr(&exprs[0]);
+                } else if is_sqlite && exprs.len() > 1 {
                     self.gen_sqlite_extreme("MIN", exprs);
                 } else {
                     self.write_keyword("LEAST(");

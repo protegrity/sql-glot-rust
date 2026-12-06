@@ -5834,6 +5834,18 @@ fn sqlite_current_timestamp_and_extremes() {
         Dialect::Ansi,
         Dialect::Sqlite,
     );
+    validate_with_dialect(
+        "SELECT GREATEST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
     // A target that has the functions keeps them.
     validate_with_dialect(
         "SELECT GREATEST(a, b)",
@@ -5867,6 +5879,7 @@ fn position_and_strpos_map_to_each_target() {
         (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
         (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
         (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
     ] {
         validate_with_dialect("SELECT POSITION('a' IN s)", expected, Dialect::Ansi, target);
     }
@@ -5884,6 +5897,18 @@ fn position_and_strpos_map_to_each_target() {
         Dialect::Postgres,
         Dialect::Mysql,
     );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT POSITION(s, 'a')",
+        Dialect::ClickHouse,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::ClickHouse,
+        Dialect::Tsql,
+    );
 
     // `STRPOS` takes the haystack first and maps to the same functions.
     for (target, expected) in [
@@ -5896,6 +5921,7 @@ fn position_and_strpos_map_to_each_target() {
         (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
         (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
         (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
     ] {
         validate_with_dialect("SELECT STRPOS(s, 'a')", expected, Dialect::Postgres, target);
     }
@@ -5923,7 +5949,7 @@ fn extract_on_sqlite_and_mysql() {
         ("DOY", "SELECT CAST(STRFTIME('%j', ts) AS INTEGER)"),
         ("HOUR", "SELECT CAST(STRFTIME('%H', ts) AS INTEGER)"),
         ("MINUTE", "SELECT CAST(STRFTIME('%M', ts) AS INTEGER)"),
-        ("SECOND", "SELECT CAST(STRFTIME('%S', ts) AS INTEGER)"),
+        ("SECOND", "SELECT CAST(STRFTIME('%f', ts) AS REAL)"),
     ] {
         validate_with_dialect(
             &format!("SELECT EXTRACT({field} FROM ts)"),
@@ -5938,6 +5964,18 @@ fn extract_on_sqlite_and_mysql() {
     validate_with_dialect(
         "SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-01-31 12:34:56')",
         "SELECT CAST(STRFTIME('%Y', '2024-01-31 12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(HOUR FROM TIME '12:34:56')",
+        "SELECT CAST(STRFTIME('%H', '12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(SECOND FROM TIMESTAMP '2024-01-31 12:34:56.789')",
+        "SELECT CAST(STRFTIME('%f', '2024-01-31 12:34:56.789') AS REAL)",
         Dialect::Ansi,
         Dialect::Sqlite,
     );
