@@ -7121,3 +7121,62 @@ fn string_agg_order_by_placement() {
         );
     }
 }
+
+/// `MINUS` (Oracle, Snowflake, Spark, …) is EXCEPT. It is not reserved, so it
+/// is the operator only when a query follows; otherwise it is still a name.
+#[test]
+fn minus_set_operator() {
+    for (sql, read, write, expected) in [
+        (
+            "SELECT a FROM t MINUS SELECT a FROM u",
+            Dialect::Oracle,
+            Dialect::Postgres,
+            "SELECT a FROM t EXCEPT SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t x MINUS SELECT a FROM u ORDER BY a",
+            Dialect::Snowflake,
+            Dialect::Snowflake,
+            "SELECT a FROM t AS x EXCEPT SELECT a FROM u ORDER BY a",
+        ),
+        (
+            "SELECT a FROM t WHERE b = 1 MINUS ALL SELECT a FROM u",
+            Dialect::Spark,
+            Dialect::Spark,
+            "SELECT a FROM t WHERE b = 1 EXCEPT ALL SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t MINUS (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
+            Dialect::Oracle,
+            Dialect::Postgres,
+            "SELECT a FROM t EXCEPT (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
+        ),
+        // Oracle accepts EXCEPT only from 21c, so it gets MINUS.
+        (
+            "SELECT a FROM t MINUS SELECT a FROM u",
+            Dialect::Oracle,
+            Dialect::Oracle,
+            "SELECT a FROM t MINUS SELECT a FROM u",
+        ),
+        (
+            "SELECT a FROM t EXCEPT SELECT a FROM u",
+            Dialect::Postgres,
+            Dialect::Oracle,
+            "SELECT a FROM t MINUS SELECT a FROM u",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, read, write);
+    }
+
+    // Not followed by a query, `minus` is an alias or a column.
+    for (sql, expected) in [
+        ("SELECT a FROM t minus", "SELECT a FROM t AS minus"),
+        ("SELECT a minus FROM t", "SELECT a AS minus FROM t"),
+        (
+            "SELECT minus FROM t minus WHERE minus.minus > 1",
+            "SELECT minus FROM t AS minus WHERE minus.minus > 1",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::Ansi, Dialect::Ansi);
+    }
+}

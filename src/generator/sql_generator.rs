@@ -1050,6 +1050,8 @@ impl Generator {
         let op_kw = match sop.op {
             SetOperationType::Union => "UNION",
             SetOperationType::Intersect => "INTERSECT",
+            // Oracle accepts EXCEPT only from 21c; MINUS works on every version.
+            SetOperationType::Except if matches!(self.dialect, Some(Dialect::Oracle)) => "MINUS",
             SetOperationType::Except => "EXCEPT",
         };
         self.sep();
