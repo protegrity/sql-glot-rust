@@ -171,6 +171,10 @@ pub(super) fn render(
                 format!("({} - {})", index(end), index(start))
             }
         }
+        // ClickHouse counts the boundaries of the unit, which is exactly the
+        // non-elapsed contract. It cannot express the elapsed whole-unit count
+        // (`dateDiff(DAY, 23:00, 01:00)` is 1, not 0), so that form is refused.
+        ClickHouse if !elapsed => format!("dateDiff({unit}, {start}, {end})"),
         BigQuery if unit != "NANOSECOND" => {
             if elapsed {
                 if !subday && unit != "DAY" {

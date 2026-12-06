@@ -2452,6 +2452,44 @@ impl Generator {
         }
     }
 
+    /// `EXTRACT` on ClickHouse.
+    ///
+    /// ClickHouse 24.8 (LTS) rejects `EXTRACT(WEEK …)`, `EXTRACT(DOW …)`,
+    /// `EXTRACT(DOY …)` and `EXTRACT(EPOCH …)`; the `to*` functions are the
+    /// spelling. Other fields (`YEAR` … `MILLISECOND`) are native there and are
+    /// left alone. `toDayOfWeek` numbers Monday as 1 and Sunday as 7, while the
+    /// `EXTRACT` contract is 0 = Sunday, so the modulo restates it; `WEEK` is
+    /// the ISO week.
+    fn gen_clickhouse_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        if matches!(field, DateTimeField::DayOfWeek) {
+            self.write("(toDayOfWeek(");
+            self.gen_expr(expr);
+            self.write(") % 7)");
+            return;
+        }
+        let function = match field {
+            DateTimeField::Week => Some("toISOWeek"),
+            DateTimeField::DayOfYear => Some("toDayOfYear"),
+            DateTimeField::Epoch => Some("toUnixTimestamp"),
+            _ => None,
+        };
+        if let Some(function) = function {
+            self.write_keyword(function);
+            self.write("(");
+            self.gen_expr(expr);
+            self.write(")");
+            return;
+        }
+        // Fields 24.8 already spells: keep the native `EXTRACT`, which also
+        // leaves newer releases free to add fields we do not know about.
+        self.write_keyword("EXTRACT(");
+        self.gen_datetime_field(field);
+        self.write(" ");
+        self.write_keyword("FROM ");
+        self.gen_expr(expr);
+        self.write(")");
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -3169,6 +3207,8 @@ impl Generator {
                     }
                 } else if matches!(self.dialect, Some(Dialect::Sqlite)) {
                     self.gen_sqlite_extract(field, expr);
+                } else if matches!(self.dialect, Some(Dialect::ClickHouse)) {
+                    self.gen_clickhouse_extract(field, expr);
                 } else if matches!(
                     self.dialect,
                     Some(Dialect::Mysql)

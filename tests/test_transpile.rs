@@ -6563,6 +6563,79 @@ fn date_trunc_per_target() {
     ));
 }
 
+/// ClickHouse 24.8 (LTS) rejects `EXTRACT(WEEK/DOW/DOY/EPOCH)`, and upstream
+/// had no `DATEDIFF` translation for the target at all. The fields 24.8 does
+/// have stay native, so this only rewrites the four that do not parse.
+///
+/// The emitted forms were executed on `clickhouse local` 24.8.4.13:
+/// `toISOWeek(DATE '2024-01-01')` → `1`,
+/// `(toDayOfWeek(DATE '2024-05-17') % 7)` → `5` (0 = Sunday),
+/// `toDayOfYear(DATE '2024-05-17')` → `138`,
+/// `toUnixTimestamp(TIMESTAMP '2024-01-31 12:00:00')` → `1706673600`,
+/// and `dateDiff(DAY, DATE '2024-01-01', DATE '2024-03-15')` → `74`.
+#[test]
+fn clickhouse_extract_and_date_diff() {
+    let cases: &[(&str, &str)] = &[
+        ("SELECT EXTRACT(WEEK FROM d)", "SELECT toISOWeek(d)"),
+        ("SELECT EXTRACT(DOW FROM d)", "SELECT (toDayOfWeek(d) % 7)"),
+        ("SELECT EXTRACT(DOY FROM d)", "SELECT toDayOfYear(d)"),
+        (
+            "SELECT EXTRACT(EPOCH FROM ts)",
+            "SELECT toUnixTimestamp(ts)",
+        ),
+        // Fields 24.8 already spells are left alone, including any unit a newer
+        // release adds.
+        ("SELECT EXTRACT(YEAR FROM d)", "SELECT EXTRACT(YEAR FROM d)"),
+        (
+            "SELECT EXTRACT(MILLISECOND FROM ts)",
+            "SELECT EXTRACT(MILLISECOND FROM ts)",
+        ),
+        // ClickHouse's `dateDiff` counts unit boundaries, which is the
+        // non-elapsed `DATEDIFF` contract.
+        ("SELECT DATEDIFF(DAY, a, b)", "SELECT dateDiff(DAY, a, b)"),
+        ("SELECT DATEDIFF(WEEK, a, b)", "SELECT dateDiff(WEEK, a, b)"),
+    ];
+    for (sql, expected) in cases {
+        validate_with_dialect(sql, expected, Dialect::Ansi, Dialect::ClickHouse);
+    }
+
+    // The native spellings read back as typed nodes, so a ClickHouse statement
+    // translates to another target.
+    for sql in [
+        "SELECT toISOWeek(d)",
+        "SELECT toDayOfYear(d)",
+        "SELECT toUnixTimestamp(ts)",
+        "SELECT dateDiff(DAY, a, b)",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::ClickHouse, Dialect::ClickHouse);
+    }
+    for (sql, expected) in [
+        ("SELECT toISOWeek(d)", "SELECT EXTRACT(WEEK FROM d)"),
+        ("SELECT toDayOfYear(d)", "SELECT EXTRACT(DOY FROM d)"),
+        (
+            "SELECT toUnixTimestamp(ts)",
+            "SELECT EXTRACT(EPOCH FROM ts)",
+        ),
+        (
+            "SELECT dateDiff(DAY, a, b)",
+            "SELECT (CAST(b AS DATE) - CAST(a AS DATE))",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::ClickHouse, Dialect::Postgres);
+    }
+
+    // ClickHouse counts boundaries, so it cannot express the elapsed whole-unit
+    // count (`dateDiff(DAY, 23:00, 01:00)` is 1, not 0).
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPDIFF(DAY, a, b)",
+            Dialect::Mysql,
+            Dialect::ClickHouse
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+}
+
 /// The native spellings read back as the same typed functions, so a same-dialect
 /// transpile is unchanged and the format is converted across dialects.
 #[test]

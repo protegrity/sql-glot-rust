@@ -9683,6 +9683,15 @@ impl Parser {
                     {
                         return Ok(typed);
                     }
+                    // ClickHouse's `to*` field functions have no
+                    // `TypedFunction` variant; they are the typed `EXTRACT`
+                    // itself, which is an expression rather than a function.
+                    if final_order_by.is_empty()
+                        && !within_group
+                        && let Some(extract) = self.clickhouse_extract_call(&name, &args)
+                    {
+                        return Ok(extract);
+                    }
 
                     Ok(Expr::Function {
                         name,
@@ -10416,6 +10425,28 @@ impl Parser {
             },
             filter: None,
             over: None,
+        })
+    }
+
+    /// A ClickHouse `to*` date field as the typed `EXTRACT` it means.
+    ///
+    /// `toDayOfWeek` is deliberately absent: ClickHouse numbers Monday as 1,
+    /// while the `EXTRACT(DOW)` contract is 0 = Sunday, so reading it as the
+    /// same field would change the answer.
+    fn clickhouse_extract_call(&self, name: &str, args: &[Expr]) -> Option<Expr> {
+        if self.dialect != Dialect::ClickHouse || args.len() != 1 {
+            return None;
+        }
+        let upper = name.to_uppercase();
+        let field = match upper.as_str() {
+            "TOISOWEEK" => DateTimeField::Week,
+            "TODAYOFYEAR" => DateTimeField::DayOfYear,
+            "TOUNIXTIMESTAMP" => DateTimeField::Epoch,
+            _ => return None,
+        };
+        Some(Expr::Extract {
+            field,
+            expr: Box::new(args[0].clone()),
         })
     }
 
