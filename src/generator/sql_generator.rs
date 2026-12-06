@@ -2,6 +2,19 @@ use crate::ast::*;
 use crate::dialects::Dialect;
 use crate::precedence::binary_precedence;
 
+/// A `DATE_ADD`/`DATE_SUB`/`TIMESTAMPADD` node, split for generation.
+#[derive(Clone, Copy)]
+struct DateArithmetic<'a> {
+    expr: &'a Expr,
+    interval: &'a Expr,
+    unit: &'a DateTimeField,
+    subtract: bool,
+    /// `TIMESTAMPADD`: the result keeps the time of day.
+    timestamp_add: bool,
+    /// The unit-less Hive-family `date_add(start, days)`, which returns a date.
+    whole_days: bool,
+}
+
 /// SQL code generator that converts an AST into a SQL string.
 ///
 /// Supports all statement and expression types defined in the AST,
@@ -1968,6 +1981,239 @@ impl Generator {
         }
     }
 
+    /// Is the operand a primary — a term that no neighbouring operator can split?
+    ///
+    /// `::` binds tighter than every operator, so a postfix cast is only safe on
+    /// a primary, and a primary amount can be multiplied without parentheses.
+    /// This is an allowlist: anything not known to render as a self-delimited
+    /// term (an operator, `AT TIME ZONE`, `COLLATE`, JSON access, …) is not one.
+    fn is_primary(expr: &Expr) -> bool {
+        match expr {
+            Expr::Number(n) => !n.starts_with('-'),
+            Expr::Column { .. }
+            | Expr::StringLiteral(_)
+            | Expr::NationalStringLiteral(_)
+            | Expr::Boolean(_)
+            | Expr::Null
+            | Expr::Parameter(_)
+            | Expr::Function { .. }
+            | Expr::Case { .. }
+            | Expr::Nested(_)
+            | Expr::Subquery(_)
+            | Expr::Cast { .. }
+            | Expr::TryCast { .. }
+            | Expr::Extract { .. }
+            | Expr::Coalesce(_)
+            | Expr::NullIf { .. }
+            | Expr::ArrayLiteral(_)
+            | Expr::ArrayIndex { .. } => true,
+            // Date arithmetic is rendered as `x + INTERVAL …` on some targets,
+            // so it is an operator form even though the node itself is atomic.
+            Expr::TypedFunction { func, .. } => !Self::is_date_arithmetic(func),
+            _ => false,
+        }
+    }
+
+    fn is_date_arithmetic(func: &TypedFunction) -> bool {
+        matches!(
+            func,
+            TypedFunction::DateAdd { .. }
+                | TypedFunction::DateSub { .. }
+                | TypedFunction::TimestampAdd { .. }
+        )
+    }
+
+    /// `amount * factor`, parenthesizing the amount unless it is a primary.
+    fn scaled_amount(interval: &Expr, amount: &str, factor: u32) -> String {
+        if Self::is_primary(interval) {
+            format!("{amount} * {factor}")
+        } else {
+            format!("({amount}) * {factor}")
+        }
+    }
+
+    /// `POSITION` and `STRPOS` for the target.
+    ///
+    /// Both take a needle and a haystack; `POSITION` spells it needle-first,
+    /// `STRPOS` haystack-first. SQLite, BigQuery, Oracle and the Hive family
+    /// have `INSTR(haystack, needle)`, MySQL `LOCATE(needle, haystack)`, and
+    /// T-SQL/Snowflake `CHARINDEX(needle, haystack)`; PostgreSQL, DuckDB and
+    /// Trino keep the two native spellings. Returns whether it wrote the call.
+    fn gen_string_position(&mut self, name: &str, args: &[Expr]) -> bool {
+        let Some((needle, haystack)) = Self::position_arguments(name, args) else {
+            return false;
+        };
+        use Dialect::*;
+        match self.dialect.unwrap_or(Ansi) {
+            Tsql | Fabric | Snowflake => {
+                self.write_keyword("CHARINDEX(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Mysql | SingleStore | Doris | StarRocks => {
+                self.write_keyword("LOCATE(");
+                self.gen_expr(needle);
+                self.write(", ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+            Sqlite | BigQuery | Oracle | Hive | Spark | Databricks => {
+                self.write_keyword("INSTR(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            DuckDb | Trino | Presto | Athena => {
+                self.write_keyword("STRPOS(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            ClickHouse => {
+                self.write_keyword("POSITION(");
+                self.gen_expr(haystack);
+                self.write(", ");
+                self.gen_expr(needle);
+                self.write(")");
+            }
+            _ => {
+                self.write_keyword("POSITION(");
+                self.gen_expr(needle);
+                self.write(" ");
+                self.write_keyword("IN ");
+                self.gen_expr(haystack);
+                self.write(")");
+            }
+        }
+        true
+    }
+
+    /// The `(needle, haystack)` of a position call.
+    ///
+    /// `POSITION` may arrive as two arguments or as the standard
+    /// `POSITION(needle IN haystack)` shape, which the generic argument parser
+    /// reads as one `IN` list; `STRPOS` is always haystack-first.
+    fn position_arguments<'a>(name: &str, args: &'a [Expr]) -> Option<(&'a Expr, &'a Expr)> {
+        let needle_first = |args: &'a [Expr]| match args {
+            [needle, haystack] => Some((needle, haystack)),
+            [
+                Expr::InList {
+                    expr,
+                    list,
+                    negated: false,
+                },
+            ] if list.len() == 1 => Some((expr.as_ref(), &list[0])),
+            _ => None,
+        };
+        match name.to_uppercase().as_str() {
+            // A transform may have renamed `POSITION` for the target already;
+            // the three needle-first names are read the same way.
+            "POSITION" | "CHARINDEX" | "LOCATE" => needle_first(args),
+            // `STRPOS` and `INSTR` take the haystack first.
+            "STRPOS" | "INSTR" => match args {
+                [haystack, needle] => Some((needle, haystack)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `EXTRACT` on SQLite.
+    ///
+    /// SQLite has no `EXTRACT` at all; the fields come from `STRFTIME`, whose
+    /// text result is cast to a number. Seconds use `%f` to preserve fractional
+    /// seconds. `%w` is Sunday-based 0–6, which is the numbering `DOW` promises,
+    /// and `%j` is the one-based day of year. Quarter has no `STRFTIME` code:
+    /// it is `(month + 2) / 3`.
+    ///
+    /// A typed date/time/timestamp literal is unwrapped first: SQLite's
+    /// `CAST(… AS DATE|TIME)` is not a temporal value, so `STRFTIME` on it would
+    /// not read the text.
+    fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        let value = match expr {
+            Expr::Cast {
+                expr: value,
+                data_type:
+                    DataType::Date
+                    | DataType::Time { .. }
+                    | DataType::Timestamp { .. }
+                    | DataType::DateTime,
+            } if matches!(value.as_ref(), Expr::StringLiteral(_)) => value.as_ref(),
+            other => other,
+        };
+        let strftime = |g: &mut Self, code: &str| {
+            g.write_keyword("CAST(STRFTIME(");
+            g.write("'");
+            g.write(code);
+            g.write("', ");
+            g.gen_expr(value);
+            g.write(") AS ");
+            g.write_keyword("INTEGER");
+            g.write(")");
+        };
+        match field {
+            DateTimeField::Year => strftime(self, "%Y"),
+            DateTimeField::Month => strftime(self, "%m"),
+            DateTimeField::Day => strftime(self, "%d"),
+            DateTimeField::DayOfWeek => strftime(self, "%w"),
+            DateTimeField::DayOfYear => strftime(self, "%j"),
+            DateTimeField::Hour => strftime(self, "%H"),
+            DateTimeField::Minute => strftime(self, "%M"),
+            DateTimeField::Second => {
+                self.write_keyword("CAST(STRFTIME('%f', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("REAL");
+                self.write(")");
+            }
+            DateTimeField::Quarter => {
+                self.write_keyword("CAST((CAST(STRFTIME('%m', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 2) / 3 AS ");
+                self.write_keyword("INTEGER");
+                self.write(")");
+            }
+            DateTimeField::Week => {
+                // ISO week: the week number of the Thursday of that week. The
+                // Thursday is `3 - ((%w + 6) % 7)` days away from the date.
+                self.write_keyword("CAST((CAST(STRFTIME('%j', DATE(");
+                self.gen_expr(value);
+                self.write(", (3 - ((CAST(STRFTIME('%w', ");
+                self.gen_expr(value);
+                self.write(") AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 6) % 7)) || ' days')) AS ");
+                self.write_keyword("INTEGER");
+                self.write(") + 6) / 7 AS ");
+                self.write_keyword("INTEGER");
+                self.write(")");
+            }
+            _ => {
+                // No `STRFTIME` code: week (ISO), epoch, the sub-second units
+                // and the timezone fields. Refuse rather than emit an `EXTRACT`
+                // SQLite cannot parse.
+                self.unsupported.get_or_insert_with(|| {
+                    format!(
+                        "EXTRACT({}) has no exact translation for Sqlite",
+                        Self::datetime_field_name(field)
+                    )
+                });
+                self.write_keyword("EXTRACT(");
+                self.gen_datetime_field(field);
+                self.write(" ");
+                self.write_keyword("FROM ");
+                self.gen_expr(value);
+                self.write(")");
+            }
+        }
+    }
+
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
         for (i, expr) in exprs.iter().enumerate() {
             if i > 0 {
@@ -2079,6 +2325,20 @@ impl Generator {
                 ) {
                     (Some(parent), Some(child)) => child < parent || (right && child == parent),
                     _ => true,
+                }
+            }
+            (_, Expr::TypedFunction { func, .. }) if self.infix_date_arithmetic(func) => {
+                match parent {
+                    BinaryOperator::Plus | BinaryOperator::Minus => right,
+                    BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::BitwiseAnd
+                    | BinaryOperator::BitwiseOr
+                    | BinaryOperator::BitwiseXor
+                    | BinaryOperator::ShiftLeft
+                    | BinaryOperator::ShiftRight => true,
+                    _ => false,
                 }
             }
             _ => false,
@@ -2228,6 +2488,20 @@ impl Generator {
                 order_by,
                 within_group,
             } => {
+                // `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)`
+                // are the same operation with the arguments in opposite orders,
+                // and each target has its own function and order. The flat
+                // `POSITION(needle, haystack)` two-argument form is the same
+                // call.
+                if !*distinct
+                    && filter.is_none()
+                    && over.is_none()
+                    && order_by.is_empty()
+                    && !*within_group
+                    && self.gen_string_position(name, args)
+                {
+                    return;
+                }
                 self.write(name);
                 self.write("(");
                 if *distinct {
@@ -2527,9 +2801,22 @@ impl Generator {
                     )
                 );
                 if is_postgres {
-                    self.gen_expr(expr);
-                    self.write("::");
-                    self.gen_data_type(data_type);
+                    // `::` binds tighter than every operator, so an operand
+                    // that is one needs the `CAST(…)` spelling: `a + b::DATE`
+                    // casts `b`, not `a + b`. That is also the spelling Python
+                    // sqlglot uses for a date/timestamp arithmetic operand.
+                    if Self::is_primary(expr) {
+                        self.gen_expr(expr);
+                        self.write("::");
+                        self.gen_data_type(data_type);
+                    } else {
+                        self.write_keyword("CAST(");
+                        self.gen_expr(expr);
+                        self.write(" ");
+                        self.write_keyword("AS ");
+                        self.gen_data_type(data_type);
+                        self.write(")");
+                    }
                 } else {
                     self.write_keyword("CAST(");
                     self.gen_expr(expr);
@@ -2621,6 +2908,118 @@ impl Generator {
                             // with no Oracle equivalent (EPOCH, MILLI/MICRO/NANO, bare
                             // TIMEZONE) fall through to a native EXTRACT Oracle rejects — a
                             // fail-safe hard error rather than silently-wrong output.
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(self.dialect, Some(Dialect::Sqlite)) {
+                    self.gen_sqlite_extract(field, expr);
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Mysql)
+                        | Some(Dialect::SingleStore)
+                        | Some(Dialect::Doris)
+                        | Some(Dialect::StarRocks)
+                ) {
+                    // MySQL's `EXTRACT` has no DAYOFWEEK/DAYOFYEAR fields.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write("(DAYOFWEEK(");
+                            self.gen_expr(expr);
+                            self.write(") - 1)");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write("DAYOFYEAR(");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Trino) | Some(Dialect::Presto) | Some(Dialect::Athena)
+                ) {
+                    // Trino numbers DOW 1=Monday..7=Sunday; the `EXTRACT`
+                    // contract here is 0=Sunday, so Sunday wraps to 0.
+                    if matches!(field, DateTimeField::DayOfWeek) {
+                        self.write("(EXTRACT(DOW FROM ");
+                        self.gen_expr(expr);
+                        self.write(") % 7)");
+                    } else {
+                        self.write_keyword("EXTRACT(");
+                        self.gen_datetime_field(field);
+                        self.write(" ");
+                        self.write_keyword("FROM ");
+                        self.gen_expr(expr);
+                        self.write(")");
+                    }
+                } else if matches!(
+                    self.dialect,
+                    Some(Dialect::Spark) | Some(Dialect::Databricks)
+                ) {
+                    // Spark numbers DOW 1=Sunday..7=Saturday.
+                    if matches!(field, DateTimeField::DayOfWeek) {
+                        self.write("(EXTRACT(DOW FROM ");
+                        self.gen_expr(expr);
+                        self.write(") - 1)");
+                    } else {
+                        self.write_keyword("EXTRACT(");
+                        self.gen_datetime_field(field);
+                        self.write(" ");
+                        self.write_keyword("FROM ");
+                        self.gen_expr(expr);
+                        self.write(")");
+                    }
+                } else if matches!(self.dialect, Some(Dialect::BigQuery)) {
+                    // BigQuery's fields are DAYOFWEEK (1=Sunday..7=Saturday) and
+                    // DAYOFYEAR; `DOW`/`DOY` are not fields it accepts.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write("(EXTRACT(DAYOFWEEK FROM ");
+                            self.gen_expr(expr);
+                            self.write(") - 1)");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write("EXTRACT(DAYOFYEAR FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
+                            self.write_keyword("EXTRACT(");
+                            self.gen_datetime_field(field);
+                            self.write(" ");
+                            self.write_keyword("FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                    }
+                } else if matches!(self.dialect, Some(Dialect::Snowflake)) {
+                    // `DOW`/`DOY` are not Snowflake date parts; the functions
+                    // are DAYOFWEEK (0=Sunday..6=Saturday) and DAYOFYEAR, and
+                    // DATE_PART is the Snowflake spelling for them.
+                    match field {
+                        DateTimeField::DayOfWeek => {
+                            self.write_keyword("DATE_PART(DAYOFWEEK, ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        DateTimeField::DayOfYear => {
+                            self.write_keyword("DATE_PART(DAYOFYEAR, ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
+                        _ => {
                             self.write_keyword("EXTRACT(");
                             self.gen_datetime_field(field);
                             self.write(" ");
@@ -2993,15 +3392,110 @@ impl Generator {
         self.gen_expr(&Expr::StringLiteral(format!(" {part}")));
     }
 
-    fn gen_date_arithmetic(
-        &mut self,
-        expr: &Expr,
-        interval: &Expr,
-        unit: &DateTimeField,
-        subtract: bool,
-        timestamp_add: bool,
-    ) {
+    /// Split a date-arithmetic node into what the generators need.
+    fn date_arithmetic_parts(func: &TypedFunction) -> Option<DateArithmetic<'_>> {
+        const DAY: DateTimeField = DateTimeField::Day;
+        match func {
+            TypedFunction::DateAdd {
+                expr,
+                interval,
+                unit,
+            }
+            | TypedFunction::DateSub {
+                expr,
+                interval,
+                unit,
+            } => Some(DateArithmetic {
+                expr,
+                interval,
+                unit: unit.as_ref().unwrap_or(&DAY),
+                subtract: matches!(func, TypedFunction::DateSub { .. }),
+                timestamp_add: false,
+                // The Hive-family `date_add(start, days)`: no unit and a bare
+                // amount. It counts whole days and returns a date whatever the
+                // operand's type, so the result must stay a date.
+                whole_days: unit.is_none() && !matches!(interval.as_ref(), Expr::Interval { .. }),
+            }),
+            TypedFunction::TimestampAdd {
+                expr,
+                interval,
+                unit,
+            } => Some(DateArithmetic {
+                expr,
+                interval,
+                unit,
+                subtract: false,
+                timestamp_add: true,
+                whole_days: false,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Does the arithmetic keep a time of day (rather than produce a date)?
+    fn timestamp_arithmetic(d: &DateArithmetic<'_>) -> bool {
+        d.timestamp_add
+            || matches!(
+                d.unit,
+                DateTimeField::Hour
+                    | DateTimeField::Minute
+                    | DateTimeField::Second
+                    | DateTimeField::Millisecond
+                    | DateTimeField::Microsecond
+                    | DateTimeField::Nanosecond
+            )
+            || matches!(
+                d.expr,
+                Expr::Cast {
+                    data_type: DataType::Timestamp { .. } | DataType::DateTime,
+                    ..
+                } | Expr::TypedFunction {
+                    func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
+                    ..
+                }
+            )
+            || matches!(d.expr, Expr::TypedFunction { func, .. }
+                if Self::date_arithmetic_parts(func).is_some_and(|inner| !inner.whole_days && Self::timestamp_arithmetic(&inner)))
+    }
+
+    /// Hive writes date arithmetic as `x ± INTERVAL …` unless it is whole-day
+    /// arithmetic on a date, which keeps `date_add`/`date_sub`.
+    fn hive_interval_arithmetic(d: &DateArithmetic<'_>) -> bool {
+        !d.whole_days
+            && !matches!(d.interval, Expr::Interval { .. })
+            && (Self::timestamp_arithmetic(d)
+                || !matches!(d.unit, DateTimeField::Day | DateTimeField::Week))
+    }
+
+    /// Is this date arithmetic rendered as an infix `x ± INTERVAL …` for the
+    /// target, so that a surrounding operator could regroup it?
+    fn infix_date_arithmetic(&self, func: &TypedFunction) -> bool {
+        let Some(d) = Self::date_arithmetic_parts(func) else {
+            return false;
+        };
+        match self.dialect {
+            Some(
+                Dialect::Postgres
+                | Dialect::DuckDb
+                | Dialect::Redshift
+                | Dialect::Materialize
+                | Dialect::RisingWave,
+            ) => true,
+            Some(Dialect::Hive) => Self::hive_interval_arithmetic(&d),
+            _ => false,
+        }
+    }
+
+    fn gen_date_arithmetic(&mut self, d: DateArithmetic<'_>) {
         use Dialect::*;
+        let DateArithmetic {
+            expr,
+            interval,
+            unit,
+            subtract,
+            timestamp_add,
+            whole_days,
+        } = d;
         let target = self.dialect.unwrap_or(Ansi);
         if matches!(
             target,
@@ -3018,27 +3512,7 @@ impl Generator {
                 "Date arithmetic with an interval without a single amount and unit has no exact translation for {target}"
             ));
         }
-        let subday = matches!(
-            unit,
-            DateTimeField::Hour
-                | DateTimeField::Minute
-                | DateTimeField::Second
-                | DateTimeField::Millisecond
-                | DateTimeField::Microsecond
-                | DateTimeField::Nanosecond
-        );
-        let timestamp = timestamp_add
-            || subday
-            || matches!(
-                expr,
-                Expr::Cast {
-                    data_type: DataType::Timestamp { .. } | DataType::DateTime,
-                    ..
-                } | Expr::TypedFunction {
-                    func: TypedFunction::CurrentTimestamp | TypedFunction::TimestampAdd { .. },
-                    ..
-                }
-            );
+        let timestamp = Self::timestamp_arithmetic(&d);
 
         if target == Sqlite {
             self.write_keyword(if timestamp { "DATETIME(" } else { "DATE(" });
@@ -3089,8 +3563,107 @@ impl Generator {
                 format!("TIMESTAMP(DATETIME_{op}(DATETIME({date}), INTERVAL {amount} {part}))")
             }
             BigQuery if timestamp => format!("TIMESTAMP_{op}({date}, INTERVAL {amount} {part})"),
-            Hive | Spark | Databricks if unit == &DateTimeField::Day => {
-                format!("DATE_{op}({date}, {amount})")
+            // `date_add(start, days)` returns a date whatever the operand.
+            Hive | Spark | Databricks if whole_days => format!("DATE_{op}({date}, {amount})"),
+            // Hive interval arithmetic keeps a timestamp's time of day, keeps a
+            // date a date for the year-month units, and clamps the day of month
+            // as MySQL does (`add_months` would move a month end to a month end
+            // and return a string).
+            Hive if !whole_interval && Self::hive_interval_arithmetic(&d) => {
+                let (scale, hive_part) = match unit {
+                    DateTimeField::Year => (1, "YEAR"),
+                    DateTimeField::Quarter => (3, "MONTH"),
+                    DateTimeField::Month => (1, "MONTH"),
+                    DateTimeField::Week => (7, "DAY"),
+                    DateTimeField::Day => (1, "DAY"),
+                    DateTimeField::Hour => (1, "HOUR"),
+                    DateTimeField::Minute => (1, "MINUTE"),
+                    DateTimeField::Second => (1, "SECOND"),
+                    _ => {
+                        self.unsupported.get_or_insert_with(|| {
+                            format!(
+                                "date arithmetic with unit {part} has no exact translation for Hive"
+                            )
+                        });
+                        (1, part)
+                    }
+                };
+                let length = match interval {
+                    Expr::Number(n) if scale == 1 && n.bytes().all(|b| b.is_ascii_digit()) => {
+                        format!("'{n}'")
+                    }
+                    _ if scale == 1 => format!("({amount})"),
+                    _ => format!("({})", Self::scaled_amount(interval, &amount, scale)),
+                };
+                let sign = if subtract { "-" } else { "+" };
+                format!("{date} {sign} INTERVAL {length} {hive_part}")
+            }
+            // Whole days on a date: `date_add` counts days and returns a date.
+            Hive | Spark | Databricks
+                if !whole_interval
+                    && !timestamp
+                    && matches!(unit, DateTimeField::Day | DateTimeField::Week) =>
+            {
+                if unit == &DateTimeField::Week {
+                    let days = Self::scaled_amount(interval, &amount, 7);
+                    format!("DATE_{op}({date}, ({days}))")
+                } else {
+                    format!("DATE_{op}({date}, {amount})")
+                }
+            }
+            // Spark 3's `add_months` returns a date and clamps the day of month
+            // as MySQL does.
+            Spark | Databricks
+                if !whole_interval
+                    && !timestamp
+                    && matches!(
+                        unit,
+                        DateTimeField::Month | DateTimeField::Quarter | DateTimeField::Year
+                    ) =>
+            {
+                let months = match unit {
+                    DateTimeField::Month if subtract => format!("-({amount})"),
+                    DateTimeField::Month => amount.clone(),
+                    _ => {
+                        let factor = if unit == &DateTimeField::Quarter {
+                            3
+                        } else {
+                            12
+                        };
+                        let months =
+                            format!("({})", Self::scaled_amount(interval, &amount, factor));
+                        if subtract {
+                            format!("-{months}")
+                        } else {
+                            months
+                        }
+                    }
+                };
+                format!("ADD_MONTHS({date}, {months})")
+            }
+            // `timestampadd` keeps the time of day, takes an expression amount
+            // and clamps the day of month as MySQL does.
+            Spark | Databricks if !whole_interval => {
+                if !matches!(
+                    unit,
+                    DateTimeField::Year
+                        | DateTimeField::Quarter
+                        | DateTimeField::Month
+                        | DateTimeField::Week
+                        | DateTimeField::Day
+                        | DateTimeField::Hour
+                        | DateTimeField::Minute
+                        | DateTimeField::Second
+                        | DateTimeField::Millisecond
+                        | DateTimeField::Microsecond
+                ) {
+                    self.unsupported.get_or_insert_with(|| {
+                        format!(
+                            "date arithmetic with unit {part} has no exact translation for {target}"
+                        )
+                    });
+                }
+                format!("TIMESTAMPADD({part}, {}, {date})", signed_amount())
             }
             _ if whole_interval => format!("DATE_{op}({date}, {amount})"),
             _ => {
@@ -3221,6 +3794,32 @@ impl Generator {
         self.write(")");
     }
 
+    /// `GREATEST`/`LEAST` on SQLite.
+    ///
+    /// SQLite has neither scalar function, but its `MAX`/`MIN` take several
+    /// arguments — and return NULL when any argument is NULL, while
+    /// `GREATEST`/`LEAST` skip NULLs. Rotating the arguments through
+    /// `COALESCE` puts a non-NULL one first at each position, which restores
+    /// the skipping; this is the rewrite Python sqlglot uses.
+    fn gen_sqlite_extreme(&mut self, function: &str, exprs: &[Expr]) {
+        self.write_keyword(function);
+        self.write("(");
+        for rotation in 0..exprs.len() {
+            if rotation > 0 {
+                self.write(", ");
+            }
+            self.write_keyword("COALESCE(");
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.gen_expr(&exprs[(i + rotation) % exprs.len()]);
+            }
+            self.write(")");
+        }
+        self.write(")");
+    }
+
     /// Generate SQL for a typed function expression.
     fn gen_typed_function(&mut self, func: &TypedFunction) {
         let dialect = self.dialect;
@@ -3247,27 +3846,13 @@ impl Generator {
 
         match func {
             // ── Date/Time ──────────────────────────────────────────────
-            TypedFunction::DateAdd {
-                expr,
-                interval,
-                unit,
+            TypedFunction::DateAdd { .. }
+            | TypedFunction::DateSub { .. }
+            | TypedFunction::TimestampAdd { .. } => {
+                if let Some(d) = Self::date_arithmetic_parts(func) {
+                    self.gen_date_arithmetic(d);
+                }
             }
-            | TypedFunction::DateSub {
-                expr,
-                interval,
-                unit,
-            } => self.gen_date_arithmetic(
-                expr,
-                interval,
-                unit.as_ref().unwrap_or(&DateTimeField::Day),
-                matches!(func, TypedFunction::DateSub { .. }),
-                false,
-            ),
-            TypedFunction::TimestampAdd {
-                expr,
-                interval,
-                unit,
-            } => self.gen_date_arithmetic(expr, interval, unit, false, true),
             TypedFunction::DateDiff { start, end, unit } => {
                 self.gen_date_diff(
                     start,
@@ -3359,13 +3944,14 @@ impl Generator {
                     // only valid spelling, matching the sibling CurrentDate /
                     // CurrentTime arms above.
                     self.write_keyword("CURRENT_TIMESTAMP");
+                } else if is_sqlite {
+                    // SQLite has no `NOW()`: `CURRENT_TIMESTAMP` is the
+                    // keyword, and `CURRENT_TIMESTAMP()` is not its grammar.
+                    self.write_keyword("CURRENT_TIMESTAMP");
                 } else if is_mysql
                     || matches!(
                         dialect,
-                        Some(Dialect::Postgres)
-                            | Some(Dialect::DuckDb)
-                            | Some(Dialect::Sqlite)
-                            | Some(Dialect::Redshift)
+                        Some(Dialect::Postgres) | Some(Dialect::DuckDb) | Some(Dialect::Redshift)
                     )
                 {
                     self.write_keyword("NOW()");
@@ -4106,14 +4692,26 @@ impl Generator {
                 self.write(")");
             }
             TypedFunction::Greatest { exprs } => {
-                self.write_keyword("GREATEST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() == 1 {
+                    self.gen_expr(&exprs[0]);
+                } else if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MAX", exprs);
+                } else {
+                    self.write_keyword("GREATEST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Least { exprs } => {
-                self.write_keyword("LEAST(");
-                self.gen_expr_list(exprs);
-                self.write(")");
+                if is_sqlite && exprs.len() == 1 {
+                    self.gen_expr(&exprs[0]);
+                } else if is_sqlite && exprs.len() > 1 {
+                    self.gen_sqlite_extreme("MIN", exprs);
+                } else {
+                    self.write_keyword("LEAST(");
+                    self.gen_expr_list(exprs);
+                    self.write(")");
+                }
             }
             TypedFunction::Mod { left, right } => {
                 self.write_keyword("MOD(");

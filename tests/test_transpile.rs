@@ -5792,6 +5792,588 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// SQLite function availability: CURRENT_TIMESTAMP and GREATEST/LEAST
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `NOW()`, and `sqlite3` rejects it (`no such function: NOW`).
+/// The bare `CURRENT_TIMESTAMP` keyword is what it has. It also has no scalar
+/// `GREATEST`/`LEAST`: its `MAX`/`MIN` take several arguments but return NULL
+/// if any is NULL, so the COALESCE rotation restores the NULL-skipping those
+/// functions promise (Python sqlglot's rewrite).
+#[test]
+fn sqlite_current_timestamp_and_extremes() {
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT CURRENT_TIMESTAMP",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // The other targets that had `NOW()` keep it.
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT NOW()",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT MAX(COALESCE(a, b), COALESCE(b, a))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a, b, c)",
+        "SELECT MAX(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a, b, c)",
+        "SELECT MIN(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // A target that has the functions keeps them.
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT GREATEST(a, b)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// POSITION / STRPOS: each target's function and argument order
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)` are one
+/// operation with the arguments in opposite orders, and the targets disagree on
+/// both the name and the order: MySQL `LOCATE(needle, haystack)`, SQLite,
+/// BigQuery, Hive `INSTR(haystack, needle)`, T-SQL/Snowflake
+/// `CHARINDEX(needle, haystack)`, PostgreSQL `POSITION(… IN …)`, DuckDB/Trino
+/// `STRPOS`. 0.12.0 passed the `POSITION(… IN …)` form through as
+/// `CHARINDEX('a' IN (s))` on T-SQL — invalid — and `STRPOS` unchanged to every
+/// target.
+#[test]
+fn position_and_strpos_map_to_each_target() {
+    // The standard `POSITION(needle IN haystack)` form.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT POSITION('a' IN s)", expected, Dialect::Ansi, target);
+    }
+
+    // The flat two-argument spelling is the same call.
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT LOCATE('a', s)",
+        Dialect::Postgres,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT POSITION(s, 'a')",
+        Dialect::ClickHouse,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::ClickHouse,
+        Dialect::Tsql,
+    );
+
+    // `STRPOS` takes the haystack first and maps to the same functions.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT STRPOS(s, 'a')", expected, Dialect::Postgres, target);
+    }
+}
+
+// EXTRACT on SQLite and MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `EXTRACT`; the fields come from `STRFTIME`, whose result is
+/// text, so each is cast to an integer. Quarter has no code and is
+/// `(month + 2) / 3`; `%w` is Sunday-based 0–6 (the numbering `DOW` promises)
+/// and `%j` is the one-based day of year. MySQL has `EXTRACT` but not its
+/// `DAYOFWEEK`/`DAYOFYEAR` fields.
+#[test]
+fn extract_on_sqlite_and_mysql() {
+    for (field, expected) in [
+        ("YEAR", "SELECT CAST(STRFTIME('%Y', ts) AS INTEGER)"),
+        (
+            "QUARTER",
+            "SELECT CAST((CAST(STRFTIME('%m', ts) AS INTEGER) + 2) / 3 AS INTEGER)",
+        ),
+        ("MONTH", "SELECT CAST(STRFTIME('%m', ts) AS INTEGER)"),
+        ("DAY", "SELECT CAST(STRFTIME('%d', ts) AS INTEGER)"),
+        ("DOW", "SELECT CAST(STRFTIME('%w', ts) AS INTEGER)"),
+        ("DOY", "SELECT CAST(STRFTIME('%j', ts) AS INTEGER)"),
+        ("HOUR", "SELECT CAST(STRFTIME('%H', ts) AS INTEGER)"),
+        ("MINUTE", "SELECT CAST(STRFTIME('%M', ts) AS INTEGER)"),
+        ("SECOND", "SELECT CAST(STRFTIME('%f', ts) AS REAL)"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT EXTRACT({field} FROM ts)"),
+            expected,
+            Dialect::Ansi,
+            Dialect::Sqlite,
+        );
+    }
+
+    // A typed literal is unwrapped: SQLite's CAST(… AS DATE) is not a date
+    // value, so STRFTIME would not read it as text.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-01-31 12:34:56')",
+        "SELECT CAST(STRFTIME('%Y', '2024-01-31 12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(HOUR FROM TIME '12:34:56')",
+        "SELECT CAST(STRFTIME('%H', '12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(SECOND FROM TIMESTAMP '2024-01-31 12:34:56.789')",
+        "SELECT CAST(STRFTIME('%f', '2024-01-31 12:34:56.789') AS REAL)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // Week is ISO-8601: the week number of the Thursday of that week, since
+    // STRFTIME has no ISO week code.
+    validate_with_dialect(
+        "SELECT EXTRACT(WEEK FROM ts)",
+        "SELECT CAST((CAST(STRFTIME('%j', DATE(ts, (3 - ((CAST(STRFTIME('%w', ts) AS INTEGER) + 6) % 7)) || ' days')) AS INTEGER) + 6) / 7 AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // MySQL: the two fields EXTRACT does not have.
+    validate_with_dialect(
+        "SELECT EXTRACT(DOW FROM ts)",
+        "SELECT (DAYOFWEEK(ts) - 1)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(DOY FROM ts)",
+        "SELECT DAYOFYEAR(ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // The units MySQL's EXTRACT does have keep the native form.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+}
+
+// DOW/DOY numbering across targets
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DOW` is 0=Sunday..6=Saturday and `DOY` is 1-based. Not every target agrees
+/// on either the numbering or the field name: Trino's DOW is Monday-based
+/// (1..7), Spark's is Sunday-based but 1..7, BigQuery has no `DOW`/`DOY` field
+/// (it has `DAYOFWEEK`/`DAYOFYEAR`), and Snowflake spells both through
+/// `DATE_PART`. The generic `EXTRACT(DOW …)` was invalid on BigQuery/Snowflake
+/// and off by one on Trino/Spark.
+#[test]
+fn extract_day_of_week_numbering() {
+    for (target, expected) in [
+        (Dialect::Trino, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Presto, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Spark, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::Databricks, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::BigQuery, "SELECT (EXTRACT(DAYOFWEEK FROM ts) - 1)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFWEEK, ts)"),
+        (Dialect::DuckDb, "SELECT EXTRACT(DOW FROM ts)"),
+        (Dialect::Postgres, "SELECT EXTRACT(DOW FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOW FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    for (target, expected) in [
+        (Dialect::BigQuery, "SELECT EXTRACT(DAYOFYEAR FROM ts)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFYEAR, ts)"),
+        (Dialect::Trino, "SELECT EXTRACT(DOY FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOY FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    // Units both targets spell natively are untouched.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Snowflake,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// A postfix cast needs the `CAST(…)` spelling for a non-primary operand
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// On the PostgreSQL family a cast is written `expr::TYPE`. `::` binds tighter
+/// than every operator, so an operand that is an operator form must go through
+/// `CAST(…)` — otherwise `CAST(a + b AS DATE)` went out as `a + b::DATE`, which
+/// casts `b` and leaves the addition alone, and `CAST(DATE_ADD(d, INTERVAL 3
+/// DAY) AS DATE)` became `d + INTERVAL '3 DAY'::DATE` (PGlite: "cannot cast type
+/// interval to date").
+#[test]
+fn test_postfix_cast_of_non_primary_operand() {
+    // Operator forms use the `CAST(…)` spelling.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(-x AS DATE)",
+        "SELECT CAST(-x AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(x IS NULL AS DATE)",
+        "SELECT CAST(x IS NULL AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        "SELECT CAST(a IN (1, 2) AS DATE)",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // Date arithmetic renders as `x + INTERVAL …` there, so it is one too.
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(DATE_ADD(d, INTERVAL 3 DAY) AS DATE)",
+        "SELECT CAST(d + INTERVAL '3 DAY' AS DATE)",
+        Dialect::Mysql,
+        Dialect::Redshift,
+    );
+
+    // A primary keeps the postfix spelling, as before.
+    validate_with_dialect(
+        "SELECT CAST(a AS DATE)",
+        "SELECT a::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(COALESCE(a, b) AS DATE)",
+        "SELECT COALESCE(a, b)::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST(CAST(a AS TEXT) AS DATE)",
+        "SELECT a::TEXT::DATE",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    // Non-arithmetic operators bind looser than `::` too.
+    validate_with_dialect(
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        "SELECT CAST(ts AT TIME ZONE 'UTC' AS DATE)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+    validate_with_dialect(
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INTEGER)",
+        "SELECT CAST('abc' SIMILAR TO 'a%' AS INT)",
+        Dialect::Postgres,
+        Dialect::Postgres,
+    );
+
+    // The other targets already use `CAST(…)` and are unchanged.
+    validate_with_dialect(
+        "SELECT CAST(a + b AS DATE)",
+        "SELECT CAST(a + b AS DATE)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Date and timestamp arithmetic on the Hive family
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Spark/Hive `date_add(start, days)` counts whole days and returns a date, so
+/// it cannot carry a timestamp addition: `DATE_ADD(ts, 3)` drops the time, and
+/// `DATE_ADD(ts, INTERVAL 4 HOUR)` is not Hive at all.
+///
+/// - Spark/Databricks use `timestampadd` for a timestamp: it keeps the time of
+///   day, takes an expression amount, and clamps the day of month like MySQL.
+///   A date keeps `date_add` for days and uses `add_months` (which clamps since
+///   Spark 3) for the calendar units.
+/// - Hive uses interval arithmetic, which keeps a timestamp a timestamp, keeps a
+///   date a date for the year-month units, and clamps like MySQL; its
+///   `add_months` would move a month end to a month end and return a string.
+/// - The source `date_add(start, days)` itself returns a date whatever the
+///   operand, so it is kept as is.
+#[test]
+fn hive_family_date_and_timestamp_arithmetic() {
+    // Spark/Databricks: a timestamp goes through `timestampadd`.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
+        "SELECT TIMESTAMPADD(DAY, 3, ts)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        Dialect::Mysql,
+        Dialect::Databricks,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
+        "SELECT TIMESTAMPADD(QUARTER, n + 1, ts)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        "SELECT TIMESTAMPADD(MICROSECOND, 1, ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
+    );
+    // Subtraction negates the amount once.
+    validate_with_dialect(
+        "SELECT DATE_SUB(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 2 HOUR)",
+        "SELECT TIMESTAMPADD(HOUR, -(2), TIMESTAMP '2024-01-10 12:00:00')",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    // A function call cannot be regrouped by the operator around it.
+    validate_with_dialect(
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        Dialect::Databricks,
+        Dialect::Databricks,
+    );
+    // An inner timestamp addition makes the outer one a timestamp too.
+    validate_with_dialect(
+        "SELECT DATE_ADD(DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', INTERVAL 1 HOUR), INTERVAL 1 MONTH)",
+        "SELECT TIMESTAMPADD(MONTH, 1, TIMESTAMPADD(HOUR, 1, TIMESTAMP '2024-01-10 12:00:00'))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+
+    // Spark/Databricks: a date keeps the date type.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 3 DAY)",
+        "SELECT DATE_SUB(d, 3)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 WEEK)",
+        "SELECT DATE_ADD(d, (1 * 7))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, 1)",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 MONTH)",
+        "SELECT ADD_MONTHS(d, -(1))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 1 QUARTER)",
+        "SELECT ADD_MONTHS(d, (1 * 3))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL 1 YEAR)",
+        "SELECT ADD_MONTHS(d, -(1 * 12))",
+        Dialect::Mysql,
+        Dialect::Spark,
+    );
+    // A compound amount is grouped before it is scaled.
+    validate_with_dialect(
+        "SELECT DATEADD(WEEK, n + 1, d)",
+        "SELECT DATE_ADD(d, ((n + 1) * 7))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+    validate_with_dialect(
+        "SELECT DATEADD(YEAR, n + 1, d)",
+        "SELECT ADD_MONTHS(d, ((n + 1) * 12))",
+        Dialect::Tsql,
+        Dialect::Spark,
+    );
+
+    // Hive: interval arithmetic for a timestamp and for the calendar units.
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(HOUR, 4, ts)",
+        "SELECT ts + INTERVAL '4' HOUR",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT TIMESTAMPADD(DAY, n, ts)",
+        "SELECT ts + INTERVAL (n) DAY",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_ADD(DATE '2024-04-30', INTERVAL 1 MONTH)",
+        "SELECT DATE '2024-04-30' + INTERVAL '1' MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT DATE_SUB(d, INTERVAL n + 1 QUARTER)",
+        "SELECT d - INTERVAL ((n + 1) * 3) MONTH",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    validate_with_dialect(
+        "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+        "SELECT end_ts - (start_ts + INTERVAL '1' HOUR)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive: whole days on a date keep `date_add`.
+    validate_with_dialect(
+        "SELECT DATE_ADD(d, INTERVAL 3 DAY)",
+        "SELECT DATE_ADD(d, 3)",
+        Dialect::Mysql,
+        Dialect::Hive,
+    );
+    // Hive intervals have no sub-second unit: refuse rather than guess.
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPADD(MICROSECOND, 4, ts)",
+            Dialect::Mysql,
+            Dialect::Hive
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+
+    // The source `date_add(start, days)` returns a date whatever the operand.
+    for dialect in [Dialect::Hive, Dialect::Spark, Dialect::Databricks] {
+        validate_with_dialect(
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            "SELECT DATE_ADD(TIMESTAMP '2024-01-10 12:00:00', 1)",
+            dialect,
+            dialect,
+        );
+    }
+}
+
+/// On the targets that write date arithmetic as `x ± INTERVAL …`, an enclosing
+/// operator must not regroup it: `end_ts - start_ts + INTERVAL '1 HOUR'` adds
+/// the hour to the difference instead of subtracting it.
+#[test]
+fn infix_date_arithmetic_keeps_its_grouping() {
+    for dialect in [Dialect::Postgres, Dialect::DuckDb] {
+        validate_with_dialect(
+            "SELECT end_ts - TIMESTAMPADD(HOUR, 1, start_ts)",
+            "SELECT end_ts - (start_ts + INTERVAL '1 HOUR')",
+            Dialect::Mysql,
+            dialect,
+        );
+        validate_with_dialect(
+            "SELECT 2 * DATE_ADD(d, INTERVAL 1 DAY)",
+            "SELECT 2 * (d + INTERVAL '1 DAY')",
+            Dialect::Mysql,
+            dialect,
+        );
+        // A left operand of `+`/`-` already groups correctly.
+        validate_with_dialect(
+            "SELECT DATE_ADD(d, INTERVAL 1 DAY) - x",
+            "SELECT d + INTERVAL '1 DAY' - x",
+            Dialect::Mysql,
+            dialect,
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // Date formatting, parsing and truncation per target
 // ═════════════════════════════════════════════════════════════════════════════
 
