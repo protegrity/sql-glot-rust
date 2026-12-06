@@ -145,7 +145,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-sqlglot-rust = "0.13.0"
+sqlglot-rust = "0.13.1"
 ```
 
 ### Parse and generate SQL
