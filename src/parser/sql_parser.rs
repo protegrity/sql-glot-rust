@@ -9477,7 +9477,7 @@ impl Parser {
                         return Ok(expr);
                     }
 
-                    let args = if self.peek_type() == &TokenType::RParen {
+                    let mut args = if self.peek_type() == &TokenType::RParen {
                         vec![]
                     } else if self.peek_type() == &TokenType::Star {
                         self.advance();
@@ -9489,6 +9489,15 @@ impl Parser {
                         }
                         a
                     };
+                    // ClickHouse's flat POSITION(haystack, needle) form is the
+                    // inverse of the canonical needle-first representation
+                    // used by the standard `POSITION(needle IN haystack)`.
+                    if self.dialect == Dialect::ClickHouse
+                        && name.eq_ignore_ascii_case("POSITION")
+                        && args.len() == 2
+                    {
+                        args.swap(0, 1);
+                    }
 
                     // Optional aggregate ORDER BY inside arg list (Postgres / Spark):
                     //   array_agg(x ORDER BY y DESC)

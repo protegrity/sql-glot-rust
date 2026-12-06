@@ -1376,7 +1376,7 @@ fn test_validate_all_now_writes() {
             (Dialect::Postgres, "SELECT NOW()"),
             (Dialect::Mysql, "SELECT NOW()"),
             (Dialect::DuckDb, "SELECT NOW()"),
-            (Dialect::Sqlite, "SELECT NOW()"),
+            (Dialect::Sqlite, "SELECT CURRENT_TIMESTAMP"),
             (Dialect::Redshift, "SELECT NOW()"),
             // → CURRENT_TIMESTAMP
             (Dialect::Ansi, "SELECT CURRENT_TIMESTAMP()"),
@@ -1413,7 +1413,7 @@ fn test_validate_all_getdate_writes() {
             (Dialect::Postgres, "SELECT NOW()"),
             (Dialect::Mysql, "SELECT NOW()"),
             (Dialect::DuckDb, "SELECT NOW()"),
-            (Dialect::Sqlite, "SELECT NOW()"),
+            (Dialect::Sqlite, "SELECT CURRENT_TIMESTAMP"),
             (Dialect::BigQuery, "SELECT CURRENT_TIMESTAMP()"),
             (Dialect::Snowflake, "SELECT CURRENT_TIMESTAMP()"),
             (Dialect::Hive, "SELECT CURRENT_TIMESTAMP()"),
@@ -2181,9 +2181,10 @@ fn test_complex_select_identity_all_dialects() {
             assert_identity(sql, *dialect);
         }
     }
-    // EXTRACT identity - T-SQL/Fabric use DATEPART instead, so skip those
+    // EXTRACT identity — T-SQL/Fabric use DATEPART and SQLite has no EXTRACT
+    // (it spells the field with STRFTIME), so skip those.
     for dialect in Dialect::all() {
-        if !matches!(dialect, Dialect::Tsql | Dialect::Fabric) {
+        if !matches!(dialect, Dialect::Tsql | Dialect::Fabric | Dialect::Sqlite) {
             assert_identity("SELECT EXTRACT(YEAR FROM d) FROM t", *dialect);
         }
     }
