@@ -471,7 +471,7 @@ fn test_string_to_text_sqlite() {
 fn test_int_to_bigint_bigquery() {
     assert_transpile(
         "SELECT CAST(x AS INT) FROM t",
-        "SELECT CAST(x AS BIGINT) FROM t",
+        "SELECT CAST(x AS INT64) FROM t",
         Dialect::Postgres,
         Dialect::BigQuery,
     );
@@ -486,7 +486,7 @@ fn test_int_to_bigint_bigquery() {
 fn test_float_to_double_bigquery() {
     assert_transpile(
         "SELECT CAST(x AS FLOAT) FROM t",
-        "SELECT CAST(x AS DOUBLE) FROM t",
+        "SELECT CAST(x AS FLOAT64) FROM t",
         Dialect::Postgres,
         Dialect::BigQuery,
     );
@@ -2021,7 +2021,7 @@ fn test_materialize_identity() {
 fn test_create_table_type_mapping_postgres_to_bigquery() {
     assert_transpile(
         "CREATE TABLE t (id INT, name TEXT, data BYTEA)",
-        "CREATE TABLE t (id BIGINT, name STRING, data BYTEA)",
+        "CREATE TABLE t (id INT64, name STRING, data BYTEA)",
         Dialect::Postgres,
         Dialect::BigQuery,
     );

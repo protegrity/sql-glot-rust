@@ -1174,7 +1174,7 @@ fn test_transpile_type_mapping_int_to_bigint() {
     // INT → BIGINT for BigQuery
     validate_with_dialect(
         "SELECT CAST(x AS INT) FROM t",
-        "SELECT CAST(x AS BIGINT) FROM t",
+        "SELECT CAST(x AS INT64) FROM t",
         Dialect::Postgres,
         Dialect::BigQuery,
     );
@@ -1185,9 +1185,182 @@ fn test_transpile_type_mapping_float_to_double() {
     // FLOAT → DOUBLE for BigQuery
     validate_with_dialect(
         "SELECT CAST(x AS FLOAT) FROM t",
-        "SELECT CAST(x AS DOUBLE) FROM t",
+        "SELECT CAST(x AS FLOAT64) FROM t",
         Dialect::Postgres,
         Dialect::BigQuery,
+    );
+}
+
+/// CAST target types use the spelling each engine actually has, rather than
+/// passing the portable name through.
+#[test]
+fn cast_type_spelling_per_target() {
+    let cases: &[(&str, Dialect, &str)] = &[
+        // MySQL's integer and boolean cast target is SIGNED; MariaDB rejects
+        // BIGINT as a cast type.
+        (
+            "SELECT CAST(x AS BIGINT)",
+            Dialect::Mysql,
+            "SELECT CAST(x AS SIGNED)",
+        ),
+        (
+            "SELECT CAST(x AS BOOLEAN)",
+            Dialect::Mysql,
+            "SELECT CAST(x AS SIGNED)",
+        ),
+        (
+            "SELECT CAST(7 AS BOOLEAN)",
+            Dialect::Doris,
+            "SELECT CAST(7 AS BOOLEAN)",
+        ),
+        (
+            "SELECT CAST(7 AS BOOLEAN)",
+            Dialect::StarRocks,
+            "SELECT CAST(7 AS BOOLEAN)",
+        ),
+        (
+            "SELECT CAST(x AS BIGINT)",
+            Dialect::Sqlite,
+            "SELECT CAST(x AS INTEGER)",
+        ),
+        (
+            "SELECT CAST(x AS BOOLEAN)",
+            Dialect::Sqlite,
+            "SELECT CAST(x AS INTEGER)",
+        ),
+        (
+            "SELECT CAST(x AS DECIMAL(10,2))",
+            Dialect::Sqlite,
+            "SELECT CAST(x AS NUMERIC(10, 2))",
+        ),
+        (
+            "SELECT CAST(x AS DOUBLE)",
+            Dialect::Sqlite,
+            "SELECT CAST(x AS REAL)",
+        ),
+        // BigQuery's names: INT64/BOOL/FLOAT64, and a parameterless NUMERIC.
+        (
+            "SELECT CAST(x AS BIGINT)",
+            Dialect::BigQuery,
+            "SELECT CAST(x AS INT64)",
+        ),
+        (
+            "SELECT CAST(x AS BOOLEAN)",
+            Dialect::BigQuery,
+            "SELECT CAST(x AS BOOL)",
+        ),
+        (
+            "SELECT CAST(x AS DECIMAL)",
+            Dialect::BigQuery,
+            "SELECT CAST(x AS NUMERIC)",
+        ),
+        (
+            "SELECT CAST(x AS DOUBLE)",
+            Dialect::BigQuery,
+            "SELECT CAST(x AS FLOAT64)",
+        ),
+        // T-SQL: BIT, NUMERIC and FLOAT.
+        (
+            "SELECT CAST(x AS BOOLEAN)",
+            Dialect::Tsql,
+            "SELECT CAST(x AS BIT)",
+        ),
+        (
+            "SELECT CAST(x AS DECIMAL(10,2))",
+            Dialect::Tsql,
+            "SELECT CAST(x AS NUMERIC(10, 2))",
+        ),
+        (
+            "SELECT CAST(x AS DOUBLE)",
+            Dialect::Tsql,
+            "SELECT CAST(x AS FLOAT)",
+        ),
+        // PostgreSQL's double is two words.
+        (
+            "SELECT CAST(x AS DOUBLE)",
+            Dialect::Postgres,
+            "SELECT x::DOUBLE PRECISION",
+        ),
+        // A target whose spelling already matched is unchanged.
+        (
+            "SELECT CAST(x AS DECIMAL(10,2))",
+            Dialect::DuckDb,
+            "SELECT CAST(x AS DECIMAL(10, 2))",
+        ),
+    ];
+    for (sql, target, expected) in cases {
+        validate_with_dialect(sql, expected, Dialect::Ansi, *target);
+    }
+}
+
+#[test]
+fn bigquery_rejects_parameterized_decimal_casts() {
+    for sql in [
+        "SELECT CAST(1.234 AS DECIMAL(10,2))",
+        "SELECT TRY_CAST(x AS NUMERIC(3))",
+        "SELECT CAST(xs AS ARRAY<DECIMAL(10,2)>)",
+    ] {
+        assert!(
+            matches!(transpile(sql, Dialect::Ansi, Dialect::BigQuery),
+                Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("NUMERIC")),
+            "{sql}"
+        );
+    }
+}
+
+/// A column definition keeps the name the engine uses in DDL, which is not
+/// always the name its `CAST` accepts: MySQL casts to `SIGNED` but declares
+/// `BIGINT`, and BigQuery permits `NUMERIC(p, s)` in DDL but not in casts.
+#[test]
+fn data_type_spelling_in_ddl() {
+    let sql = "CREATE TABLE t (i BIGINT, b BOOLEAN, n NUMERIC(10,2))";
+    for (target, expected) in [
+        (
+            Dialect::Mysql,
+            "CREATE TABLE t (i BIGINT, b BOOLEAN, n DECIMAL(10, 2))",
+        ),
+        (
+            Dialect::BigQuery,
+            "CREATE TABLE t (i INT64, b BOOL, n NUMERIC(10, 2))",
+        ),
+        (
+            Dialect::Sqlite,
+            "CREATE TABLE t (i BIGINT, b BOOLEAN, n NUMERIC(10, 2))",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::Ansi, target);
+    }
+}
+
+#[test]
+#[ignore = "requires the sqlite3 CLI"]
+fn sqlite_cast_and_column_affinity_preserve_integer_keys() {
+    let sqlite = |sql| transpile(sql, Dialect::Ansi, Dialect::Sqlite).unwrap();
+    let ddl = sqlite("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL, n NUMERIC(16,0))");
+    let counts =
+        sqlite("SELECT COUNT(DISTINCT CAST(id AS DECIMAL(16,0))), COUNT(DISTINCT n) FROM t");
+    let sql = format!(
+        "{ddl};
+         INSERT INTO t VALUES (9007199254740992, 9007199254740992), (9007199254740993, 9007199254740993);
+         {counts};
+         INSERT OR IGNORE INTO t (n) VALUES (0);
+         SELECT COUNT(*) FROM t;"
+    );
+    let output = std::process::Command::new("sqlite3")
+        .args(["-batch", "-noheader", ":memory:", &sql])
+        .output()
+        .expect("run sqlite3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["2|2", "2"]
     );
 }
 
@@ -3510,7 +3683,7 @@ fn cr019_divide_pg_to_tsql() {
 fn cr019_divide_cast_divisor() {
     validate_with_dialect(
         "SELECT a / CAST(b AS DECIMAL(18, 4)) FROM t",
-        "SELECT a / NULLIF(CAST(b AS DECIMAL(18, 4)), 0) FROM t",
+        "SELECT a / NULLIF(CAST(b AS NUMERIC(18, 4)), 0) FROM t",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -3550,7 +3723,7 @@ fn cr019_q74_outer_predicate() {
     )
     .unwrap();
     assert!(
-        out.contains("v.y2 / NULLIF(CAST(v.y1 AS DECIMAL(18, 4)), 0)"),
+        out.contains("v.y2 / NULLIF(CAST(v.y1 AS NUMERIC(18, 4)), 0)"),
         "divisor must be zero-guarded: {out}"
     );
 }
@@ -3694,7 +3867,7 @@ fn cr029_control_cast_divisor_still_guarded() {
     // A CAST divisor is non-literal — the q74 shape must remain guarded.
     validate_with_dialect(
         "SELECT a / CAST(b AS DECIMAL(18, 4)) FROM t",
-        "SELECT a / NULLIF(CAST(b AS DECIMAL(18, 4)), 0) FROM t",
+        "SELECT a / NULLIF(CAST(b AS NUMERIC(18, 4)), 0) FROM t",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -3712,7 +3885,7 @@ fn cr029_control_q74_outer_predicate_still_guarded() {
     )
     .unwrap();
     assert!(
-        out.contains("v.y2 / NULLIF(CAST(v.y1 AS DECIMAL(18, 4)), 0)"),
+        out.contains("v.y2 / NULLIF(CAST(v.y1 AS NUMERIC(18, 4)), 0)"),
         "non-literal q74 divisor must stay zero-guarded: {out}"
     );
 }
