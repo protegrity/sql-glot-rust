@@ -15,6 +15,13 @@ struct DateArithmetic<'a> {
     whole_days: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateDiffKind {
+    Boundary,
+    TsqlBoundary,
+    Elapsed,
+}
+
 /// Where an ORDER BY list appears. This decides how its keys resolve when
 /// `NULLS FIRST`/`NULLS LAST` has to be emulated with a leading `CASE` key.
 #[derive(Clone, Copy)]
@@ -145,6 +152,18 @@ impl Generator {
 
     fn write_keyword(&mut self, s: &str) {
         self.write(s);
+    }
+
+    fn write_string_literal(&mut self, value: &str) {
+        let escape_backslash = self.dialect == Some(Dialect::ClickHouse);
+        self.output.push('\'');
+        for ch in value.chars() {
+            if ch == '\'' || (escape_backslash && ch == '\\') {
+                self.output.push(ch);
+            }
+            self.output.push(ch);
+        }
+        self.output.push('\'');
     }
 
     /// Emit a column/table alias, automatically wrapping it in the target
@@ -1695,10 +1714,8 @@ impl Generator {
         }
 
         if let Some(comment) = &col.comment {
-            self.write(" ");
-            self.write_keyword("COMMENT '");
-            self.write(&comment.replace('\'', "''"));
-            self.write("'");
+            self.write_keyword(" COMMENT ");
+            self.write_string_literal(comment);
         }
     }
 
@@ -2353,12 +2370,8 @@ impl Generator {
         }
     }
 
-    /// A typed date/time/timestamp literal as a SQLite date-function operand.
-    ///
-    /// SQLite has no `DATE '…'` literal syntax, and its `CAST(… AS DATE|TIME)`
-    /// is not a temporal value (it takes numeric affinity), so the date
-    /// functions would not read the text. The bare string is what they expect.
-    fn sqlite_temporal_operand(expr: &Expr) -> &Expr {
+    /// The text of a typed temporal literal, for functions that parse it themselves.
+    fn temporal_literal_operand(expr: &Expr) -> &Expr {
         match expr {
             Expr::Cast {
                 expr: value,
@@ -2380,9 +2393,9 @@ impl Generator {
     /// and `%j` is the one-based day of year. Quarter has no `STRFTIME` code:
     /// it is `(month + 2) / 3`.
     ///
-    /// The operand is unwrapped by [`Self::sqlite_temporal_operand`] first.
+    /// The operand is unwrapped by [`Self::temporal_literal_operand`] first.
     fn gen_sqlite_extract(&mut self, field: &DateTimeField, expr: &Expr) {
-        let value = Self::sqlite_temporal_operand(expr);
+        let value = Self::temporal_literal_operand(expr);
         let strftime = |g: &mut Self, code: &str| {
             g.write_keyword("CAST(STRFTIME(");
             g.write("'");
@@ -2450,6 +2463,51 @@ impl Generator {
                 self.write(")");
             }
         }
+    }
+
+    /// `EXTRACT` on ClickHouse.
+    ///
+    /// ClickHouse 24.8 (LTS) rejects `EXTRACT(WEEK …)`, `EXTRACT(DOW …)`,
+    /// `EXTRACT(DOY …)` and `EXTRACT(EPOCH …)`; the `to*` functions are the
+    /// spelling. Other fields (`YEAR` … `MILLISECOND`) are native there and are
+    /// left alone. Week and weekday modes are explicit: their defaults are not
+    /// shared by PostgreSQL and BigQuery.
+    fn gen_clickhouse_extract(&mut self, field: &DateTimeField, expr: &Expr) {
+        if *field == DateTimeField::Epoch {
+            if matches!(expr, Expr::Interval { .. }) {
+                self.unsupported.get_or_insert_with(|| {
+                    "EXTRACT(EPOCH FROM INTERVAL) has no exact ClickHouse translation".into()
+                });
+            }
+            // ClickHouse's TIMESTAMP literal is second-resolution. Feed literal
+            // text directly to DateTime64, and keep signed PostgreSQL microseconds.
+            self.write("toDecimal128(toDateTime64(");
+            self.gen_expr(Self::temporal_literal_operand(expr));
+            self.write(", 6, 'UTC'), 6)");
+            return;
+        }
+        let call = match field {
+            DateTimeField::DayOfWeek => Some(("toDayOfWeek(", ", 2)")),
+            DateTimeField::SundayDayOfWeek => Some(("toDayOfWeek(", ", 3)")),
+            DateTimeField::SundayWeek => Some(("toWeek(", ", 0)")),
+            DateTimeField::Week => Some(("toISOWeek(", ")")),
+            DateTimeField::DayOfYear => Some(("toDayOfYear(", ")")),
+            _ => None,
+        };
+        if let Some((prefix, suffix)) = call {
+            self.write(prefix);
+            self.gen_expr(expr);
+            self.write(suffix);
+            return;
+        }
+        // Fields 24.8 already spells: keep the native `EXTRACT`, which also
+        // leaves newer releases free to add fields we do not know about.
+        self.write_keyword("EXTRACT(");
+        self.gen_datetime_field(field);
+        self.write(" ");
+        self.write_keyword("FROM ");
+        self.gen_expr(expr);
+        self.write(")");
     }
 
     fn gen_expr_list(&mut self, exprs: &[Expr]) {
@@ -2611,21 +2669,15 @@ impl Generator {
                 if matches!(self.dialect, Some(Dialect::Oracle) | Some(Dialect::Tsql))
                     && !s.is_ascii()
                 {
-                    self.write("N'");
-                } else {
-                    self.write("'");
+                    self.write("N");
                 }
-                self.write(&s.replace('\'', "''"));
-                self.write("'");
+                self.write_string_literal(s);
             }
             Expr::NationalStringLiteral(s) => {
                 if matches!(self.dialect, Some(Dialect::Oracle) | Some(Dialect::Tsql)) {
-                    self.write("N'");
-                } else {
-                    self.write("'");
+                    self.write("N");
                 }
-                self.write(&s.replace('\'', "''"));
-                self.write("'");
+                self.write_string_literal(s);
             }
             Expr::Boolean(b) => {
                 // SQL Server/Fabric have no boolean type and Oracle (<= 21c) has
@@ -3015,9 +3067,8 @@ impl Generator {
                         );
                         if !ansi_typed_literal_unsupported {
                             self.write_keyword(kw);
-                            self.write(" '");
-                            self.write(val);
-                            self.write("'");
+                            self.write(" ");
+                            self.write_string_literal(val);
                             return;
                         }
                     }
@@ -3086,6 +3137,23 @@ impl Generator {
                 self.write(")");
             }
             Expr::Extract { field, expr } => {
+                let native_sunday_fields =
+                    matches!(self.dialect, Some(Dialect::ClickHouse | Dialect::BigQuery));
+                let one_based = *field == DateTimeField::SundayDayOfWeek && !native_sunday_fields;
+                if *field == DateTimeField::SundayWeek && !native_sunday_fields {
+                    self.unsupported.get_or_insert_with(|| {
+                        format!(
+                            "Sunday-based EXTRACT(WEEK) has no exact translation for {}",
+                            self.dialect.unwrap_or(Dialect::Ansi)
+                        )
+                    });
+                }
+                let field = if one_based {
+                    self.write("(");
+                    &DateTimeField::DayOfWeek
+                } else {
+                    field
+                };
                 if matches!(self.dialect, Some(Dialect::Tsql) | Some(Dialect::Fabric)) {
                     match field {
                         DateTimeField::Epoch => {
@@ -3169,6 +3237,8 @@ impl Generator {
                     }
                 } else if matches!(self.dialect, Some(Dialect::Sqlite)) {
                     self.gen_sqlite_extract(field, expr);
+                } else if matches!(self.dialect, Some(Dialect::ClickHouse)) {
+                    self.gen_clickhouse_extract(field, expr);
                 } else if matches!(
                     self.dialect,
                     Some(Dialect::Mysql)
@@ -3246,6 +3316,11 @@ impl Generator {
                             self.gen_expr(expr);
                             self.write(")");
                         }
+                        DateTimeField::Week => {
+                            self.write("EXTRACT(ISOWEEK FROM ");
+                            self.gen_expr(expr);
+                            self.write(")");
+                        }
                         _ => {
                             self.write_keyword("EXTRACT(");
                             self.gen_datetime_field(field);
@@ -3286,6 +3361,9 @@ impl Generator {
                     self.write_keyword("FROM ");
                     self.gen_expr(expr);
                     self.write(")");
+                }
+                if one_based {
+                    self.write(" + 1)");
                 }
             }
             Expr::Interval { value, unit } => {
@@ -3525,6 +3603,9 @@ impl Generator {
             DateTimeField::Quarter => "QUARTER",
             DateTimeField::Month => "MONTH",
             DateTimeField::Week => "WEEK",
+            DateTimeField::MondayWeek => "ISOWEEK",
+            DateTimeField::SundayWeek => "WEEK",
+            DateTimeField::SundayDayOfWeek => "DAYOFWEEK",
             DateTimeField::Day => "DAY",
             DateTimeField::DayOfWeek => "DOW",
             DateTimeField::DayOfYear => "DOY",
@@ -3558,9 +3639,41 @@ impl Generator {
         self.output.split_off(offset)
     }
 
-    fn gen_date_diff(&mut self, start: &Expr, end: &Expr, unit: &DateTimeField, elapsed: bool) {
-        let start = self.render_operand(start);
-        let end = self.render_operand(end);
+    fn gen_date_diff(
+        &mut self,
+        start: &Expr,
+        end: &Expr,
+        unit: &DateTimeField,
+        kind: DateDiffKind,
+    ) {
+        let elapsed = kind == DateDiffKind::Elapsed;
+        let mut operand = |expr: &Expr| {
+            if self.dialect == Some(Dialect::ClickHouse) && !elapsed {
+                let value = match expr {
+                    Expr::Cast {
+                        data_type: DataType::Timestamp { .. } | DataType::DateTime,
+                        ..
+                    } => Self::temporal_literal_operand(expr),
+                    _ => expr,
+                };
+                if matches!(
+                    value,
+                    Expr::StringLiteral(_) | Expr::NationalStringLiteral(_)
+                ) {
+                    let text = self.render_operand(value);
+                    // SQL Server datetime2 literals retain up to seven fractional digits.
+                    return format!("parseDateTime64BestEffort({text}, 7)");
+                }
+                if kind == DateDiffKind::TsqlBoundary {
+                    // An untyped operand may be a String column or a temporal value.
+                    let sql = self.render_operand(expr);
+                    return format!("toDateTime64({sql}, 7)");
+                }
+            }
+            self.render_operand(expr)
+        };
+        let start = operand(start);
+        let end = operand(end);
         let part = Self::datetime_field_name(unit);
         let target = self.dialect.unwrap_or(Dialect::Ansi);
         if let Some(sql) = super::date_diff::render(target, part, &start, &end, elapsed) {
@@ -3957,10 +4070,10 @@ impl Generator {
     /// SQLite assembles the result from `DATE`/`DATETIME` modifiers; weeks
     /// start on Monday (`%w` is 0 for Sunday) and a quarter backs up
     /// `(month - 1) % 3` months from the start of the month. The operand is
-    /// unwrapped by [`Self::sqlite_temporal_operand`] and is written more than
+    /// unwrapped by [`Self::temporal_literal_operand`] and is written more than
     /// once for a quarter or a week.
     fn gen_sqlite_date_trunc(&mut self, unit: &DateTimeField, expr: &Expr) {
-        let x = self.render_operand(Self::sqlite_temporal_operand(expr));
+        let x = self.render_operand(Self::temporal_literal_operand(expr));
         let sql = match unit {
             DateTimeField::Year => format!("DATE({x}, 'start of year')"),
             DateTimeField::Quarter => format!(
@@ -4108,11 +4221,14 @@ impl Generator {
                     start,
                     end,
                     unit.as_ref().unwrap_or(&DateTimeField::Day),
-                    false,
+                    DateDiffKind::Boundary,
                 );
             }
+            TypedFunction::TsqlDateDiff { start, end, unit } => {
+                self.gen_date_diff(start, end, unit, DateDiffKind::TsqlBoundary);
+            }
             TypedFunction::TimestampDiff { start, end, unit } => {
-                self.gen_date_diff(start, end, unit, true);
+                self.gen_date_diff(start, end, unit, DateDiffKind::Elapsed);
             }
             TypedFunction::DateTrunc { unit, expr } => {
                 if is_tsql {
@@ -4260,11 +4376,33 @@ impl Generator {
                     ("TO_CHAR", false)
                 };
                 let expr = if is_sqlite {
-                    Self::sqlite_temporal_operand(expr)
+                    Self::temporal_literal_operand(expr)
                 } else {
                     expr
                 };
                 self.gen_format_function(function, expr, format, format_first);
+            }
+            TypedFunction::UnixTimestamp { expr } => {
+                let (prefix, suffix) = match dialect {
+                    Some(Dialect::Postgres | Dialect::Materialize | Dialect::RisingWave) => (
+                        "CAST(TRUNC(EXTRACT(EPOCH FROM CAST(",
+                        " AS TIMESTAMPTZ))) AS BIGINT)",
+                    ),
+                    Some(Dialect::BigQuery) => ("UNIX_SECONDS(CAST(", " AS TIMESTAMP))"),
+                    Some(Dialect::ClickHouse) => ("toUnixTimestamp(", ")"),
+                    _ => {
+                        self.unsupported.get_or_insert_with(|| {
+                            format!(
+                                "ClickHouse toUnixTimestamp has no exact translation for {}",
+                                dialect.unwrap_or(Dialect::Ansi)
+                            )
+                        });
+                        ("toUnixTimestamp(", ")")
+                    }
+                };
+                self.write(prefix);
+                self.gen_expr(expr);
+                self.write(suffix);
             }
             TypedFunction::TsOrDsToDate { expr } => {
                 if is_mysql {

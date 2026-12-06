@@ -63,8 +63,8 @@ jobs:
         run: >-
           python3 scripts/operator_precedence.py --binary target/debug/sqlglot
           --mysql-command mysql --protocol=tcp --host=127.0.0.1 --user=root
-      - name: Validate date differences on SQLite, PostgreSQL and MySQL
+      - name: Validate date semantics on SQLite, PostgreSQL, MySQL and ClickHouse
         env:
           PGHOST: 127.0.0.1
           PGUSER: postgres
-        run: python3 scripts/date_diff.py --postgres --mysql
+        run: python3 scripts/date_diff.py --postgres --mysql --clickhouse

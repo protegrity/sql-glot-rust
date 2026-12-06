@@ -703,6 +703,12 @@ pub enum DateTimeField {
     HourToMinute,
     HourToSecond,
     MinuteToSecond,
+    /// Monday week boundaries in a date difference (ordinary `DATEDIFF(WEEK)` counts Sundays).
+    MondayWeek,
+    /// Week 0 precedes the first Sunday of the calendar year.
+    SundayWeek,
+    /// Sunday = 1, Saturday = 7 (BigQuery `DAYOFWEEK`).
+    SundayDayOfWeek,
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1001,6 +1007,14 @@ pub enum TypedFunction {
         expr: Box<Expr>,
         bit_length: Box<Expr>,
     },
+    /// ClickHouse's unsigned, whole-second `toUnixTimestamp`, not `EXTRACT(EPOCH)`.
+    UnixTimestamp { expr: Box<Expr> },
+    /// SQL Server implicitly converts text operands to datetime2 for `DATEDIFF`.
+    TsqlDateDiff {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        unit: DateTimeField,
+    },
 }
 
 impl TypedFunction {
@@ -1018,6 +1032,7 @@ impl TypedFunction {
                 interval.walk(visitor);
             }
             TypedFunction::DateDiff { start, end, .. }
+            | TypedFunction::TsqlDateDiff { start, end, .. }
             | TypedFunction::TimestampDiff { start, end, .. } => {
                 start.walk(visitor);
                 end.walk(visitor);
@@ -1031,7 +1046,8 @@ impl TypedFunction {
                 expr.walk(visitor);
                 format.walk(visitor);
             }
-            TypedFunction::TsOrDsToDate { expr }
+            TypedFunction::UnixTimestamp { expr }
+            | TypedFunction::TsOrDsToDate { expr }
             | TypedFunction::Year { expr }
             | TypedFunction::Month { expr }
             | TypedFunction::Day { expr } => expr.walk(visitor),
@@ -1291,6 +1307,11 @@ impl TypedFunction {
                 end: Box::new(func(*end)),
                 unit,
             },
+            TypedFunction::TsqlDateDiff { start, end, unit } => TypedFunction::TsqlDateDiff {
+                start: Box::new(func(*start)),
+                end: Box::new(func(*end)),
+                unit,
+            },
             TypedFunction::TimestampDiff { start, end, unit } => TypedFunction::TimestampDiff {
                 start: Box::new(func(*start)),
                 end: Box::new(func(*end)),
@@ -1321,6 +1342,9 @@ impl TypedFunction {
                 format: Box::new(func(*format)),
             },
             TypedFunction::TsOrDsToDate { expr } => TypedFunction::TsOrDsToDate {
+                expr: Box::new(func(*expr)),
+            },
+            TypedFunction::UnixTimestamp { expr } => TypedFunction::UnixTimestamp {
                 expr: Box::new(func(*expr)),
             },
             TypedFunction::Year { expr } => TypedFunction::Year {

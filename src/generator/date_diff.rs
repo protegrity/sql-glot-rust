@@ -14,6 +14,8 @@ fn micros(unit: &str) -> Option<i64> {
 }
 
 fn postgres(unit: &str, start: &str, end: &str, elapsed: bool) -> Option<String> {
+    let sunday_week = unit == "WEEK";
+    let unit = if unit == "ISOWEEK" { "WEEK" } else { unit };
     if unit == "DAY" && !elapsed {
         return Some(format!("(CAST({end} AS DATE) - CAST({start} AS DATE))"));
     }
@@ -21,7 +23,7 @@ fn postgres(unit: &str, start: &str, end: &str, elapsed: bool) -> Option<String>
         let ts = format!("CAST({x} AS TIMESTAMP)");
         if elapsed {
             ts
-        } else if unit == "WEEK" {
+        } else if sunday_week {
             // PostgreSQL truncates to Monday; T-SQL counts Sundays.
             format!("DATE_TRUNC('week', {ts} + INTERVAL '1 day')")
         } else {
@@ -119,6 +121,19 @@ pub(super) fn render(
     elapsed: bool,
 ) -> Option<String> {
     use Dialect::*;
+    if unit == "ISOWEEK" && !elapsed {
+        return match target {
+            ClickHouse => Some(format!("dateDiff(WEEK, {start}, {end})")),
+            BigQuery => Some(format!(
+                "DATE_DIFF(CAST({end} AS DATE), CAST({start} AS DATE), ISOWEEK)"
+            )),
+            Postgres | Materialize | RisingWave => postgres(unit, start, end, false),
+            Tsql | Fabric => Some(format!(
+                "DATEDIFF(WEEK, DATEADD(DAY, -1, {start}), DATEADD(DAY, -1, {end}))"
+            )),
+            _ => None,
+        };
+    }
     if micros(unit).is_none() && !matches!(unit, "YEAR" | "QUARTER" | "MONTH" | "NANOSECOND") {
         return None;
     }
@@ -171,6 +186,12 @@ pub(super) fn render(
                 format!("({} - {})", index(end), index(start))
             }
         }
+        // ClickHouse counts Mondays. Moving both dates forward one day makes
+        // a Sunday cross that boundary; each source operand is evaluated once.
+        ClickHouse if !elapsed && unit == "WEEK" => {
+            format!("dateDiff(WEEK, addDays({start}, 1), addDays({end}, 1))")
+        }
+        ClickHouse if !elapsed => format!("dateDiff({unit}, {start}, {end})"),
         BigQuery if unit != "NANOSECOND" => {
             if elapsed {
                 if !subday && unit != "DAY" {

@@ -203,6 +203,26 @@ fn test_string_literal_escaped_quote_with_unicode_tsql() {
 }
 
 #[test]
+fn clickhouse_date_diff_preserves_string_operands() {
+    let source =
+        r"SELECT DATEDIFF(DAY, CASE WHEN label = 'O''Brien\\archive\\' THEN a ELSE b END, c)";
+    let expected =
+        r"SELECT dateDiff(DAY, CASE WHEN label = 'O''Brien\\archive\\' THEN a ELSE b END, c)";
+    validate_with_dialect(source, expected, Dialect::Ansi, Dialect::ClickHouse);
+    validate_with_dialect(expected, expected, Dialect::ClickHouse, Dialect::ClickHouse);
+}
+
+#[test]
+fn clickhouse_escapes_national_and_typed_string_literals() {
+    validate_with_dialect(
+        r"SELECT N'O''Brien\\notes', CAST('O''Brien\\notes' AS DATE)",
+        r"SELECT 'O''Brien\\notes', DATE 'O''Brien\\notes'",
+        Dialect::Tsql,
+        Dialect::ClickHouse,
+    );
+}
+
+#[test]
 fn test_national_string_literal_still_works_with_cr007() {
     // Existing NationalStringLiteral behavior unchanged
     validate_with_dialect(
@@ -6561,6 +6581,139 @@ fn date_trunc_per_target() {
         ),
         Err(SqlglotError::UnsupportedDialectFeature(_))
     ));
+}
+
+/// ClickHouse 24.8 (LTS) rejects `EXTRACT(WEEK/DOW/DOY/EPOCH)`, and upstream
+/// had no `DATEDIFF` translation for the target at all. The fields 24.8 does
+/// have stay native, so this only rewrites the four that do not parse.
+///
+/// The emitted forms were executed on `clickhouse local` 24.8.4.13:
+/// `toISOWeek(DATE '2024-01-01')` → `1`,
+/// `toDayOfWeek(DATE '2024-05-17', 2)` → `5` (0 = Sunday),
+/// `toDayOfYear(DATE '2024-05-17')` → `138`,
+/// and `dateDiff(DAY, DATE '2024-01-01', DATE '2024-03-15')` → `74`.
+#[test]
+fn clickhouse_extract_and_date_diff() {
+    let cases: &[(&str, &str)] = &[
+        ("SELECT EXTRACT(WEEK FROM d)", "SELECT toISOWeek(d)"),
+        ("SELECT EXTRACT(DOW FROM d)", "SELECT toDayOfWeek(d, 2)"),
+        ("SELECT EXTRACT(DOY FROM d)", "SELECT toDayOfYear(d)"),
+        (
+            "SELECT EXTRACT(EPOCH FROM ts)",
+            "SELECT toDecimal128(toDateTime64(ts, 6, 'UTC'), 6)",
+        ),
+        // Fields 24.8 already spells are left alone, including any unit a newer
+        // release adds.
+        ("SELECT EXTRACT(YEAR FROM d)", "SELECT EXTRACT(YEAR FROM d)"),
+        (
+            "SELECT EXTRACT(MILLISECOND FROM ts)",
+            "SELECT EXTRACT(MILLISECOND FROM ts)",
+        ),
+        // ClickHouse's `dateDiff` counts unit boundaries, which is the
+        // non-elapsed `DATEDIFF` contract.
+        ("SELECT DATEDIFF(DAY, a, b)", "SELECT dateDiff(DAY, a, b)"),
+        (
+            "SELECT DATEDIFF(WEEK, a, b)",
+            "SELECT dateDiff(WEEK, addDays(a, 1), addDays(b, 1))",
+        ),
+    ];
+    for (sql, expected) in cases {
+        validate_with_dialect(sql, expected, Dialect::Ansi, Dialect::ClickHouse);
+    }
+
+    // The native spellings read back as typed nodes, so a ClickHouse statement
+    // translates to another target.
+    for sql in [
+        "SELECT toISOWeek(d)",
+        "SELECT toDayOfYear(d)",
+        "SELECT toUnixTimestamp(ts)",
+        "SELECT dateDiff(DAY, a, b)",
+    ] {
+        validate_with_dialect(sql, sql, Dialect::ClickHouse, Dialect::ClickHouse);
+    }
+    for (sql, expected) in [
+        ("SELECT toISOWeek(d)", "SELECT EXTRACT(WEEK FROM d)"),
+        ("SELECT toDayOfYear(d)", "SELECT EXTRACT(DOY FROM d)"),
+        (
+            "SELECT toUnixTimestamp(ts)",
+            "SELECT CAST(TRUNC(EXTRACT(EPOCH FROM CAST(ts AS TIMESTAMPTZ))) AS BIGINT)",
+        ),
+        (
+            "SELECT dateDiff(DAY, a, b)",
+            "SELECT (CAST(b AS DATE) - CAST(a AS DATE))",
+        ),
+    ] {
+        validate_with_dialect(sql, expected, Dialect::ClickHouse, Dialect::Postgres);
+    }
+
+    // A boundary count cannot implement elapsed whole units.
+    assert!(matches!(
+        transpile(
+            "SELECT TIMESTAMPDIFF(DAY, a, b)",
+            Dialect::Mysql,
+            Dialect::ClickHouse
+        ),
+        Err(SqlglotError::UnsupportedDialectFeature(_))
+    ));
+}
+
+#[test]
+fn clickhouse_calendar_boundaries_and_string_dates() {
+    validate_with_dialect(
+        "SELECT DATEDIFF(DAY, start_text, end_date) FROM t",
+        "SELECT dateDiff(DAY, toDateTime64(start_text, 7), toDateTime64(end_date, 7)) FROM t",
+        Dialect::Tsql,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT DATEDIFF(WEEK, '2024-01-06', '2024-01-07')",
+        "SELECT dateDiff(WEEK, addDays(parseDateTime64BestEffort('2024-01-06', 7), 1), addDays(parseDateTime64BestEffort('2024-01-07', 7), 1))",
+        Dialect::Tsql,
+        Dialect::ClickHouse,
+    );
+    let monday_week = "SELECT dateDiff(WEEK, a, b)";
+    validate_with_dialect(
+        monday_week,
+        monday_week,
+        Dialect::ClickHouse,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        monday_week,
+        "SELECT DATE_DIFF(CAST(b AS DATE), CAST(a AS DATE), ISOWEEK)",
+        Dialect::ClickHouse,
+        Dialect::BigQuery,
+    );
+    validate_with_dialect(
+        monday_week,
+        "SELECT DATEDIFF(WEEK, DATEADD(DAY, -1, a), DATEADD(DAY, -1, b))",
+        Dialect::ClickHouse,
+        Dialect::Tsql,
+    );
+
+    let bq = "SELECT EXTRACT(DAYOFWEEK FROM d), EXTRACT(WEEK FROM d), EXTRACT(ISOWEEK FROM d)";
+    let ch = "SELECT toDayOfWeek(d, 3), toWeek(d, 0), toISOWeek(d)";
+    validate_with_dialect(bq, ch, Dialect::BigQuery, Dialect::ClickHouse);
+    validate_with_dialect(ch, bq, Dialect::ClickHouse, Dialect::BigQuery);
+}
+
+#[test]
+fn clickhouse_epoch_and_case_sensitive_function_names() {
+    validate_with_dialect(
+        "SELECT EXTRACT(EPOCH FROM TIMESTAMP '1969-12-31 23:59:59.500000')",
+        "SELECT toDecimal128(toDateTime64('1969-12-31 23:59:59.500000', 6, 'UTC'), 6)",
+        Dialect::Postgres,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT toUnixTimestamp('2024-01-01 00:00:00')",
+        "SELECT CAST(TRUNC(EXTRACT(EPOCH FROM CAST('2024-01-01 00:00:00' AS TIMESTAMPTZ))) AS BIGINT)",
+        Dialect::ClickHouse,
+        Dialect::Postgres,
+    );
+    let udfs = "SELECT todayofyear(d), TOISOWEEK(d), tounixtimestamp(d)";
+    validate_with_dialect(udfs, udfs, Dialect::ClickHouse, Dialect::ClickHouse);
+    validate_with_dialect(udfs, udfs, Dialect::ClickHouse, Dialect::Postgres);
 }
 
 /// The native spellings read back as the same typed functions, so a same-dialect

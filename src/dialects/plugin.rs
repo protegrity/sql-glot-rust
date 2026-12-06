@@ -291,7 +291,7 @@ fn typed_function_canonical_name(func: &TypedFunction) -> &'static str {
     match func {
         TypedFunction::DateAdd { .. } => "DATE_ADD",
         TypedFunction::TimestampAdd { .. } => "TIMESTAMPADD",
-        TypedFunction::DateDiff { .. } => "DATE_DIFF",
+        TypedFunction::DateDiff { .. } | TypedFunction::TsqlDateDiff { .. } => "DATE_DIFF",
         TypedFunction::TimestampDiff { .. } => "TIMESTAMPDIFF",
         TypedFunction::DateTrunc { .. } => "DATE_TRUNC",
         TypedFunction::DateSub { .. } => "DATE_SUB",
@@ -301,6 +301,7 @@ fn typed_function_canonical_name(func: &TypedFunction) -> &'static str {
         TypedFunction::StrToTime { .. } => "STR_TO_TIME",
         TypedFunction::TimeToStr { .. } => "TIME_TO_STR",
         TypedFunction::TsOrDsToDate { .. } => "TS_OR_DS_TO_DATE",
+        TypedFunction::UnixTimestamp { .. } => "toUnixTimestamp",
         TypedFunction::Year { .. } => "YEAR",
         TypedFunction::Month { .. } => "MONTH",
         TypedFunction::Day { .. } => "DAY",
@@ -397,6 +398,7 @@ fn typed_function_args(func: &TypedFunction) -> Vec<Expr> {
         | TypedFunction::Md5 { expr }
         | TypedFunction::Sha { expr }
         | TypedFunction::TsOrDsToDate { expr }
+        | TypedFunction::UnixTimestamp { expr }
         | TypedFunction::Year { expr }
         | TypedFunction::Month { expr }
         | TypedFunction::Day { expr }
@@ -438,7 +440,8 @@ fn typed_function_args(func: &TypedFunction) -> Vec<Expr> {
             *interval.clone(),
             *expr.clone(),
         ],
-        TypedFunction::DateDiff { start, end, .. } => vec![*start.clone(), *end.clone()],
+        TypedFunction::DateDiff { start, end, .. }
+        | TypedFunction::TsqlDateDiff { start, end, .. } => vec![*start.clone(), *end.clone()],
         TypedFunction::TimestampDiff { start, end, unit } => vec![
             Expr::StringLiteral(format!("{unit:?}").to_uppercase()),
             *start.clone(),

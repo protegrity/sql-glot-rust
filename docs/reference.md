@@ -559,6 +559,26 @@ pub struct AlterTableStatement {
 
 ## Expr Enum
 
+String literals store their values without SQL quoting. When generating ClickHouse
+SQL, the generator doubles both single quotes and backslashes to preserve the
+value, including inside typed date and time literals.
+
+### ClickHouse date functions
+
+- `DATEDIFF(WEEK, ...)` from T-SQL counts Sundays; native ClickHouse `dateDiff`
+  counts Mondays. For T-SQL inputs, text literals are parsed at `datetime2(7)`
+  precision; a column can contain a date, timestamp, or ClickHouse-compatible
+  date/time text. Use ISO date or timestamp literals to avoid locale ambiguity.
+- PostgreSQL `EXTRACT(EPOCH ...)` on a date or timestamp is emitted as signed
+  decimal seconds with microsecond precision. In the other direction, native
+  `toUnixTimestamp(x)` returns **whole** seconds. Translation to PostgreSQL or
+  BigQuery assumes `x` is a timestamp or timestamp string in the ClickHouse
+  `UInt32` epoch range (0 through 4294967295 seconds). For timezone-free strings
+  the source and target must interpret them in the same timezone. The translation
+  does not emulate ClickHouse's type-specific overflow behavior outside that range.
+- BigQuery's `WEEK` (week 0 before the first Sunday), `ISOWEEK`, and `DAYOFWEEK`
+  (Sunday = 1) retain their distinct calendars when translated to ClickHouse.
+
 ### Expr Variants
 
 | Variant | Fields | SQL Example |
