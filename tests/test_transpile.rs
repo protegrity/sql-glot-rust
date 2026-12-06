@@ -5790,3 +5790,280 @@ fn date_arithmetic_negates_sqlite_amount_before_formatting() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SQLite function availability: CURRENT_TIMESTAMP and GREATEST/LEAST
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `NOW()`, and `sqlite3` rejects it (`no such function: NOW`).
+/// The bare `CURRENT_TIMESTAMP` keyword is what it has. It also has no scalar
+/// `GREATEST`/`LEAST`: its `MAX`/`MIN` take several arguments but return NULL
+/// if any is NULL, so the COALESCE rotation restores the NULL-skipping those
+/// functions promise (Python sqlglot's rewrite).
+#[test]
+fn sqlite_current_timestamp_and_extremes() {
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT CURRENT_TIMESTAMP",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // The other targets that had `NOW()` keep it.
+    validate_with_dialect(
+        "SELECT CURRENT_TIMESTAMP",
+        "SELECT NOW()",
+        Dialect::Ansi,
+        Dialect::Postgres,
+    );
+
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT MAX(COALESCE(a, b), COALESCE(b, a))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a, b, c)",
+        "SELECT MAX(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a, b, c)",
+        "SELECT MIN(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b))",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT GREATEST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT LEAST(a)",
+        "SELECT a",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    // A target that has the functions keeps them.
+    validate_with_dialect(
+        "SELECT GREATEST(a, b)",
+        "SELECT GREATEST(a, b)",
+        Dialect::Ansi,
+        Dialect::DuckDb,
+    );
+}
+
+// POSITION / STRPOS: each target's function and argument order
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `POSITION(needle IN haystack)` and `STRPOS(haystack, needle)` are one
+/// operation with the arguments in opposite orders, and the targets disagree on
+/// both the name and the order: MySQL `LOCATE(needle, haystack)`, SQLite,
+/// BigQuery, Hive `INSTR(haystack, needle)`, T-SQL/Snowflake
+/// `CHARINDEX(needle, haystack)`, PostgreSQL `POSITION(… IN …)`, DuckDB/Trino
+/// `STRPOS`. 0.12.0 passed the `POSITION(… IN …)` form through as
+/// `CHARINDEX('a' IN (s))` on T-SQL — invalid — and `STRPOS` unchanged to every
+/// target.
+#[test]
+fn position_and_strpos_map_to_each_target() {
+    // The standard `POSITION(needle IN haystack)` form.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT POSITION('a' IN s)", expected, Dialect::Ansi, target);
+    }
+
+    // The flat two-argument spelling is the same call.
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION('a', s)",
+        "SELECT LOCATE('a', s)",
+        Dialect::Postgres,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT POSITION(s, 'a')",
+        Dialect::ClickHouse,
+        Dialect::ClickHouse,
+    );
+    validate_with_dialect(
+        "SELECT POSITION(s, 'a')",
+        "SELECT CHARINDEX('a', s)",
+        Dialect::ClickHouse,
+        Dialect::Tsql,
+    );
+
+    // `STRPOS` takes the haystack first and maps to the same functions.
+    for (target, expected) in [
+        (Dialect::Postgres, "SELECT POSITION('a' IN s)"),
+        (Dialect::Mysql, "SELECT LOCATE('a', s)"),
+        (Dialect::Sqlite, "SELECT INSTR(s, 'a')"),
+        (Dialect::Tsql, "SELECT CHARINDEX('a', s)"),
+        (Dialect::DuckDb, "SELECT STRPOS(s, 'a')"),
+        (Dialect::Trino, "SELECT STRPOS(s, 'a')"),
+        (Dialect::BigQuery, "SELECT INSTR(s, 'a')"),
+        (Dialect::Snowflake, "SELECT CHARINDEX('a', s)"),
+        (Dialect::Hive, "SELECT INSTR(s, 'a')"),
+        (Dialect::ClickHouse, "SELECT POSITION(s, 'a')"),
+    ] {
+        validate_with_dialect("SELECT STRPOS(s, 'a')", expected, Dialect::Postgres, target);
+    }
+}
+
+// EXTRACT on SQLite and MySQL
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// SQLite has no `EXTRACT`; the fields come from `STRFTIME`, whose result is
+/// text, so each is cast to an integer. Quarter has no code and is
+/// `(month + 2) / 3`; `%w` is Sunday-based 0–6 (the numbering `DOW` promises)
+/// and `%j` is the one-based day of year. MySQL has `EXTRACT` but not its
+/// `DAYOFWEEK`/`DAYOFYEAR` fields.
+#[test]
+fn extract_on_sqlite_and_mysql() {
+    for (field, expected) in [
+        ("YEAR", "SELECT CAST(STRFTIME('%Y', ts) AS INTEGER)"),
+        (
+            "QUARTER",
+            "SELECT CAST((CAST(STRFTIME('%m', ts) AS INTEGER) + 2) / 3 AS INTEGER)",
+        ),
+        ("MONTH", "SELECT CAST(STRFTIME('%m', ts) AS INTEGER)"),
+        ("DAY", "SELECT CAST(STRFTIME('%d', ts) AS INTEGER)"),
+        ("DOW", "SELECT CAST(STRFTIME('%w', ts) AS INTEGER)"),
+        ("DOY", "SELECT CAST(STRFTIME('%j', ts) AS INTEGER)"),
+        ("HOUR", "SELECT CAST(STRFTIME('%H', ts) AS INTEGER)"),
+        ("MINUTE", "SELECT CAST(STRFTIME('%M', ts) AS INTEGER)"),
+        ("SECOND", "SELECT CAST(STRFTIME('%f', ts) AS REAL)"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT EXTRACT({field} FROM ts)"),
+            expected,
+            Dialect::Ansi,
+            Dialect::Sqlite,
+        );
+    }
+
+    // A typed literal is unwrapped: SQLite's CAST(… AS DATE) is not a date
+    // value, so STRFTIME would not read it as text.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM TIMESTAMP '2024-01-31 12:34:56')",
+        "SELECT CAST(STRFTIME('%Y', '2024-01-31 12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(HOUR FROM TIME '12:34:56')",
+        "SELECT CAST(STRFTIME('%H', '12:34:56') AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(SECOND FROM TIMESTAMP '2024-01-31 12:34:56.789')",
+        "SELECT CAST(STRFTIME('%f', '2024-01-31 12:34:56.789') AS REAL)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // Week is ISO-8601: the week number of the Thursday of that week, since
+    // STRFTIME has no ISO week code.
+    validate_with_dialect(
+        "SELECT EXTRACT(WEEK FROM ts)",
+        "SELECT CAST((CAST(STRFTIME('%j', DATE(ts, (3 - ((CAST(STRFTIME('%w', ts) AS INTEGER) + 6) % 7)) || ' days')) AS INTEGER) + 6) / 7 AS INTEGER)",
+        Dialect::Ansi,
+        Dialect::Sqlite,
+    );
+
+    // MySQL: the two fields EXTRACT does not have.
+    validate_with_dialect(
+        "SELECT EXTRACT(DOW FROM ts)",
+        "SELECT (DAYOFWEEK(ts) - 1)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(DOY FROM ts)",
+        "SELECT DAYOFYEAR(ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+    // The units MySQL's EXTRACT does have keep the native form.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Mysql,
+    );
+}
+
+// DOW/DOY numbering across targets
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// `DOW` is 0=Sunday..6=Saturday and `DOY` is 1-based. Not every target agrees
+/// on either the numbering or the field name: Trino's DOW is Monday-based
+/// (1..7), Spark's is Sunday-based but 1..7, BigQuery has no `DOW`/`DOY` field
+/// (it has `DAYOFWEEK`/`DAYOFYEAR`), and Snowflake spells both through
+/// `DATE_PART`. The generic `EXTRACT(DOW …)` was invalid on BigQuery/Snowflake
+/// and off by one on Trino/Spark.
+#[test]
+fn extract_day_of_week_numbering() {
+    for (target, expected) in [
+        (Dialect::Trino, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Presto, "SELECT (EXTRACT(DOW FROM ts) % 7)"),
+        (Dialect::Spark, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::Databricks, "SELECT (EXTRACT(DOW FROM ts) - 1)"),
+        (Dialect::BigQuery, "SELECT (EXTRACT(DAYOFWEEK FROM ts) - 1)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFWEEK, ts)"),
+        (Dialect::DuckDb, "SELECT EXTRACT(DOW FROM ts)"),
+        (Dialect::Postgres, "SELECT EXTRACT(DOW FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOW FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    for (target, expected) in [
+        (Dialect::BigQuery, "SELECT EXTRACT(DAYOFYEAR FROM ts)"),
+        (Dialect::Snowflake, "SELECT DATE_PART(DAYOFYEAR, ts)"),
+        (Dialect::Trino, "SELECT EXTRACT(DOY FROM ts)"),
+    ] {
+        validate_with_dialect(
+            "SELECT EXTRACT(DOY FROM ts)",
+            expected,
+            Dialect::Ansi,
+            target,
+        );
+    }
+
+    // Units both targets spell natively are untouched.
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::Snowflake,
+    );
+    validate_with_dialect(
+        "SELECT EXTRACT(YEAR FROM ts)",
+        "SELECT EXTRACT(YEAR FROM ts)",
+        Dialect::Ansi,
+        Dialect::BigQuery,
+    );
+}
