@@ -78,8 +78,8 @@ impl TimeFormatStyle {
             // T-SQL family
             Dialect::Tsql | Dialect::Fabric => TimeFormatStyle::Tsql,
 
-            // Presto family uses Java-like patterns
-            Dialect::Presto | Dialect::Trino | Dialect::Athena => TimeFormatStyle::Java,
+            // Trino's `date_format`/`date_parse` read MySQL-style patterns.
+            Dialect::Presto | Dialect::Trino | Dialect::Athena => TimeFormatStyle::Mysql,
 
             // ClickHouse
             Dialect::ClickHouse => TimeFormatStyle::ClickHouse,
