@@ -34,6 +34,9 @@ pub struct Parser {
     /// Its trailing ORDER BY / LIMIT / OFFSET / FETCH then belong to the whole
     /// set operation, so the SELECT leaves them unparsed.
     set_operand: bool,
+    /// Reject dangling `+`/`-` operators instead of treating them as Oracle
+    /// SQL*Plus continuations; set only for standalone expressions.
+    strict_expression: bool,
 }
 
 /// The ORDER BY / LIMIT / OFFSET / FETCH clauses that close a query.
@@ -58,6 +61,7 @@ impl Parser {
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
             set_operand: false,
+            strict_expression: false,
         })
     }
 
@@ -73,6 +77,7 @@ impl Parser {
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
             set_operand: false,
+            strict_expression: false,
         })
     }
 
@@ -90,6 +95,7 @@ impl Parser {
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
             set_operand: false,
+            strict_expression: false,
         })
     }
 
@@ -110,6 +116,7 @@ impl Parser {
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
             set_operand: false,
+            strict_expression: false,
         })
     }
 
@@ -7071,11 +7078,18 @@ impl Parser {
     // ══════════════════════════════════════════════════════════════
 
     pub(super) fn parse_complete_expression(&mut self) -> Result<Expr> {
+        self.strict_expression = true;
         let expression = self.parse_expr()?;
         self.expect(TokenType::Eof)?;
+        if matches!(expression, Expr::Wildcard | Expr::QualifiedWildcard { .. }) {
+            return Err(SqlglotError::ParserError {
+                message: "Wildcards are not standalone expressions".into(),
+            });
+        }
+        // Same policy as CTAS: reject clauses the parser flags as unmodeled.
         if self.unmodeled_syntax != 0 {
             return Err(SqlglotError::ParserError {
-                message: "Expression contains unrepresented syntax".into(),
+                message: "Expression contains syntax without an AST representation".into(),
             });
         }
         Ok(expression)
@@ -7847,7 +7861,8 @@ impl Parser {
                 // valid right operand (next token is a delimiter), rewind
                 // and treat the `-` as a no-op so the surrounding INSERT /
                 // tuple keeps parsing.
-                if matches!(op, BinaryOperator::Minus | BinaryOperator::Plus)
+                if !self.strict_expression
+                    && matches!(op, BinaryOperator::Minus | BinaryOperator::Plus)
                     && matches!(
                         self.peek_type(),
                         TokenType::Comma
@@ -7857,7 +7872,6 @@ impl Parser {
                             | TokenType::Semicolon
                     )
                 {
-                    self.unmodeled_syntax += 1;
                     continue;
                 }
                 let right = self.parse_multiplication()?;

@@ -22,10 +22,16 @@ pub fn parse(sql: &str, dialect: Dialect) -> Result<Statement> {
 /// Parse a standalone SQL expression, such as a computed-column formula.
 /// Uses the selected dialect's expression grammar and requires end of input.
 ///
+/// The result is the same AST that [`parse`] builds for the expression as a
+/// SELECT projection, so it shares that AST's fidelity: modifiers the AST
+/// does not model, such as `COLLATE` or `IGNORE NULLS`, are accepted and
+/// dropped. Nested clauses that a CTAS would reject as unmodeled are rejected.
+///
 /// # Errors
 ///
 /// Returns an error on invalid expressions or trailing tokens, including
-/// projection aliases, additional columns, and statement terminators.
+/// projection aliases, additional columns, statement terminators, dangling
+/// operators, and bare wildcards (`*` or `t.*`).
 ///
 /// # Examples
 ///
