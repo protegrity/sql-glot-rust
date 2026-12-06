@@ -10392,14 +10392,22 @@ impl Parser {
                 let mut it = args.into_iter();
                 let first = it.next()?;
                 let second = it.next()?;
-                // DATE_TRUNC('unit', expr) or DATE_TRUNC(unit, expr)
-                let (unit, expr) = if let Some(u) = Self::expr_to_datetime_field(&first) {
-                    (u, second)
-                } else if let Some(u) = Self::expr_to_datetime_field(&second) {
-                    (u, first)
-                } else {
-                    // Default: first = unit string, second = expr
+                // A third argument (BigQuery's time zone) has no typed form.
+                if it.next().is_some() {
                     return None;
+                }
+                let (unit, expr) = if self.dialect == Dialect::BigQuery {
+                    // DATE_TRUNC(expr, PART)
+                    (self.date_trunc_unit(&second)?, first)
+                } else if crate::dialects::is_tsql_family(self.dialect) {
+                    // DATETRUNC(datepart, expr)
+                    (self.date_trunc_unit(&first)?, second)
+                } else if let Some(u) = self.date_trunc_unit(&first) {
+                    // DATE_TRUNC('unit', expr) or DATE_TRUNC(unit, expr)
+                    (u, second)
+                } else {
+                    // DATE_TRUNC(expr, 'unit') (Doris)
+                    (self.date_trunc_unit(&second)?, first)
                 };
                 TypedFunction::DateTrunc {
                     unit,
@@ -10436,19 +10444,16 @@ impl Parser {
             "CURRENT_TIME" | "CURTIME" => TypedFunction::CurrentTime,
             "CURRENT_TIMESTAMP" | "NOW" | "GETDATE" | "SYSDATE" => TypedFunction::CurrentTimestamp,
             "STR_TO_TIME" | "STR_TO_DATE" | "TO_TIMESTAMP" | "PARSE_TIMESTAMP"
-            | "PARSE_DATETIME" => {
-                let mut it = args.into_iter();
-                let expr = it.next()?;
-                let format = it.next()?;
+            | "PARSE_DATETIME" | "STRPTIME" | "DATE_PARSE" => {
+                let (expr, format) = self.format_function_args(&upper, args)?;
                 TypedFunction::StrToTime {
                     expr: Box::new(expr),
                     format: Box::new(format),
                 }
             }
-            "TIME_TO_STR" | "DATE_FORMAT" | "FORMAT_TIMESTAMP" | "FORMAT_DATETIME" | "TO_CHAR" => {
-                let mut it = args.into_iter();
-                let expr = it.next()?;
-                let format = it.next()?;
+            "TIME_TO_STR" | "DATE_FORMAT" | "FORMAT_TIMESTAMP" | "FORMAT_DATETIME" | "TO_CHAR"
+            | "STRFTIME" => {
+                let (expr, format) = self.format_function_args(&upper, args)?;
                 TypedFunction::TimeToStr {
                     expr: Box::new(expr),
                     format: Box::new(format),
@@ -11019,6 +11024,77 @@ impl Parser {
                 "MS" => return Some(Millisecond),
                 "MCS" => return Some(Microsecond),
                 "NS" => return Some(Nanosecond),
+                _ => {}
+            }
+        }
+        Self::expr_to_datetime_field(expr)
+    }
+
+    /// The `(value, format)` arguments of a date formatting or parsing call, or
+    /// `None` when the call has no typed form for the source dialect.
+    fn format_function_args(&self, name: &str, args: Vec<Expr>) -> Option<(Expr, Expr)> {
+        let trino_family = matches!(
+            self.dialect,
+            Dialect::Presto | Dialect::Trino | Dialect::Athena
+        );
+        let typed = match name {
+            // Native spellings of other engines read as their own functions.
+            "STRPTIME" | "STRFTIME" => self.dialect == Dialect::DuckDb,
+            "DATE_PARSE" => trino_family,
+            // Trino's `format_datetime`/`parse_datetime` read Java patterns,
+            // not the MySQL-style patterns of its `date_format`; BigQuery's
+            // operate on DATETIME, not TIMESTAMP.
+            "FORMAT_DATETIME" | "PARSE_DATETIME" => {
+                !trino_family && self.dialect != Dialect::BigQuery
+            }
+            _ => true,
+        };
+        // A third argument (a time zone or a modifier) has no typed form.
+        if !typed || args.len() != 2 {
+            return None;
+        }
+        let mut it = args.into_iter();
+        let first = it.next()?;
+        let second = it.next()?;
+        let format_first = match name {
+            // BigQuery takes the format first.
+            "FORMAT_TIMESTAMP" | "PARSE_TIMESTAMP" => self.dialect == Dialect::BigQuery,
+            // DuckDB also accepts the SQLite order, `strftime(format, value)`.
+            "STRFTIME" => matches!(&first, Expr::StringLiteral(f) if f.contains('%')),
+            _ => false,
+        };
+        if format_first {
+            Some((second, first))
+        } else {
+            Some((first, second))
+        }
+    }
+
+    /// The unit of a `DATE_TRUNC`/`DATETRUNC` call.
+    ///
+    /// `DateTimeField::Week` is the ISO week. T-SQL's `week` (which follows
+    /// `DATEFIRST`) and BigQuery's `WEEK` (Sunday-based) are different weeks, so
+    /// they get no typed form and pass through unchanged; their ISO spellings
+    /// (`ISO_WEEK`, `ISOWEEK`) are the typed week.
+    fn date_trunc_unit(&self, expr: &Expr) -> Option<DateTimeField> {
+        let name = match expr {
+            Expr::Column {
+                name, table: None, ..
+            }
+            | Expr::StringLiteral(name) => name.to_ascii_uppercase(),
+            _ => return None,
+        };
+        if crate::dialects::is_tsql_family(self.dialect) {
+            match name.as_str() {
+                "WEEK" | "WK" | "WW" => return None,
+                "ISO_WEEK" | "ISOWK" | "ISOWW" => return Some(DateTimeField::Week),
+                _ => return self.date_part_unit(expr),
+            }
+        }
+        if self.dialect == Dialect::BigQuery {
+            match name.as_str() {
+                "WEEK" => return None,
+                "ISOWEEK" => return Some(DateTimeField::Week),
                 _ => {}
             }
         }
