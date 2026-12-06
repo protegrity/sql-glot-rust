@@ -59,6 +59,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
       - name: Build CLI
         run: cargo build --locked --features cli --bin sqlglot
+      - name: Validate SQLite cast and column affinities
+        run: cargo test --locked --test test_transpile sqlite_cast_and_column_affinity -- --ignored
       - name: Validate SQLite and MySQL operator semantics
         run: >-
           python3 scripts/operator_precedence.py --binary target/debug/sqlglot

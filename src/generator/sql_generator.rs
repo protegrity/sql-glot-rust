@@ -1941,7 +1941,7 @@ impl Generator {
 
     /// The target of a `CAST`/`TRY_CAST`, which some engines spell differently
     /// from the same type in DDL (MySQL `CAST(… AS SIGNED)` but `BIGINT` in a
-    /// column definition; BigQuery drops `NUMERIC` precision in a cast).
+    /// column definition).
     fn gen_cast_type(&mut self, dt: &DataType) {
         self.gen_data_type_impl(dt, true);
     }
@@ -1983,7 +1983,7 @@ impl Generator {
                 "NUMBER(19)"
             } else if is_mysql && for_cast {
                 "SIGNED"
-            } else if is_sqlite {
+            } else if is_sqlite && for_cast {
                 "INTEGER"
             } else if is_bigquery {
                 "INT64"
@@ -2009,23 +2009,17 @@ impl Generator {
             }),
             DataType::Real => self.write("REAL"),
             DataType::Decimal { precision, scale } | DataType::Numeric { precision, scale } => {
-                // SQLite has no decimal type: REAL is its numeric affinity (the
-                // precision is accepted but only documents the intent). BigQuery's
-                // NUMERIC is parameterless in the common case, and T-SQL spells
-                // the same type NUMERIC.
-                let (name, keep_precision) = if is_sqlite {
-                    ("REAL", true)
-                } else if is_bigquery {
-                    ("NUMERIC", !for_cast)
-                } else if is_tsql {
-                    ("NUMERIC", true)
+                self.write(if is_sqlite || is_bigquery || is_tsql {
+                    "NUMERIC"
                 } else {
-                    // MySQL and the PostgreSQL family spell a `NUMERIC` request
-                    // DECIMAL.
-                    ("DECIMAL", true)
-                };
-                self.write(name);
-                if keep_precision && let Some(p) = precision {
+                    "DECIMAL"
+                });
+                if let Some(p) = precision {
+                    if is_bigquery && for_cast {
+                        self.unsupported.get_or_insert_with(|| {
+                            "BigQuery does not support parameterized NUMERIC cast targets".into()
+                        });
+                    }
                     self.write(&format!("({p}"));
                     if let Some(s) = scale {
                         self.write(&format!(", {s}"));
@@ -2137,9 +2131,11 @@ impl Generator {
             // integer that holds the same two values.
             DataType::Boolean => self.write(if is_tsql {
                 "BIT"
-            } else if is_mysql && for_cast {
+            } else if for_cast
+                && matches!(self.dialect, Some(Dialect::Mysql | Dialect::SingleStore))
+            {
                 "SIGNED"
-            } else if is_sqlite {
+            } else if is_sqlite && for_cast {
                 "INTEGER"
             } else if is_bigquery {
                 "BOOL"

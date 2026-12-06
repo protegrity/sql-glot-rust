@@ -1172,7 +1172,7 @@ fn test_transpile_type_mapping_float_to_double() {
 }
 
 /// CAST target types use the spelling each engine actually has, rather than
-/// passing the portable name through. The rows match Python sqlglot 30.37.0.
+/// passing the portable name through.
 #[test]
 fn cast_type_spelling_per_target() {
     let cases: &[(&str, Dialect, &str)] = &[
@@ -1188,7 +1188,16 @@ fn cast_type_spelling_per_target() {
             Dialect::Mysql,
             "SELECT CAST(x AS SIGNED)",
         ),
-        // SQLite has INTEGER/REAL and no BOOLEAN or DECIMAL.
+        (
+            "SELECT CAST(7 AS BOOLEAN)",
+            Dialect::Doris,
+            "SELECT CAST(7 AS BOOLEAN)",
+        ),
+        (
+            "SELECT CAST(7 AS BOOLEAN)",
+            Dialect::StarRocks,
+            "SELECT CAST(7 AS BOOLEAN)",
+        ),
         (
             "SELECT CAST(x AS BIGINT)",
             Dialect::Sqlite,
@@ -1202,7 +1211,7 @@ fn cast_type_spelling_per_target() {
         (
             "SELECT CAST(x AS DECIMAL(10,2))",
             Dialect::Sqlite,
-            "SELECT CAST(x AS REAL(10, 2))",
+            "SELECT CAST(x AS NUMERIC(10, 2))",
         ),
         (
             "SELECT CAST(x AS DOUBLE)",
@@ -1221,7 +1230,7 @@ fn cast_type_spelling_per_target() {
             "SELECT CAST(x AS BOOL)",
         ),
         (
-            "SELECT CAST(x AS DECIMAL(10,2))",
+            "SELECT CAST(x AS DECIMAL)",
             Dialect::BigQuery,
             "SELECT CAST(x AS NUMERIC)",
         ),
@@ -1264,9 +1273,24 @@ fn cast_type_spelling_per_target() {
     }
 }
 
+#[test]
+fn bigquery_rejects_parameterized_decimal_casts() {
+    for sql in [
+        "SELECT CAST(1.234 AS DECIMAL(10,2))",
+        "SELECT TRY_CAST(x AS NUMERIC(3))",
+        "SELECT CAST(xs AS ARRAY<DECIMAL(10,2)>)",
+    ] {
+        assert!(
+            matches!(transpile(sql, Dialect::Ansi, Dialect::BigQuery),
+                Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("NUMERIC")),
+            "{sql}"
+        );
+    }
+}
+
 /// A column definition keeps the name the engine uses in DDL, which is not
 /// always the name its `CAST` accepts: MySQL casts to `SIGNED` but declares
-/// `BIGINT`, and BigQuery keeps `NUMERIC(p, s)` in DDL while a cast drops it.
+/// `BIGINT`, and BigQuery permits `NUMERIC(p, s)` in DDL but not in casts.
 #[test]
 fn data_type_spelling_in_ddl() {
     let sql = "CREATE TABLE t (i BIGINT, b BOOLEAN, n NUMERIC(10,2))";
@@ -1281,11 +1305,43 @@ fn data_type_spelling_in_ddl() {
         ),
         (
             Dialect::Sqlite,
-            "CREATE TABLE t (i INTEGER, b INTEGER, n REAL(10, 2))",
+            "CREATE TABLE t (i BIGINT, b BOOLEAN, n NUMERIC(10, 2))",
         ),
     ] {
         validate_with_dialect(sql, expected, Dialect::Ansi, target);
     }
+}
+
+#[test]
+#[ignore = "requires the sqlite3 CLI"]
+fn sqlite_cast_and_column_affinity_preserve_integer_keys() {
+    let sqlite = |sql| transpile(sql, Dialect::Ansi, Dialect::Sqlite).unwrap();
+    let ddl = sqlite("CREATE TABLE t (id BIGINT PRIMARY KEY NOT NULL, n NUMERIC(16,0))");
+    let counts =
+        sqlite("SELECT COUNT(DISTINCT CAST(id AS DECIMAL(16,0))), COUNT(DISTINCT n) FROM t");
+    let sql = format!(
+        "{ddl};
+         INSERT INTO t VALUES (9007199254740992, 9007199254740992), (9007199254740993, 9007199254740993);
+         {counts};
+         INSERT OR IGNORE INTO t (n) VALUES (0);
+         SELECT COUNT(*) FROM t;"
+    );
+    let output = std::process::Command::new("sqlite3")
+        .args(["-batch", "-noheader", ":memory:", &sql])
+        .output()
+        .expect("run sqlite3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["2|2", "2"]
+    );
 }
 
 #[test]

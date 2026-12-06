@@ -1408,6 +1408,16 @@ Transformations applied automatically during transpilation via typed function ex
 | `BYTEA` | MySQL, SQLite, BigQuery | `BLOB` |
 | `BLOB` | PostgreSQL | `BYTEA` |
 
+SQLite uses `NUMERIC` affinity for `DECIMAL` and `NUMERIC`, so integers can
+remain exact. It retains `BIGINT` and `BOOLEAN` in column declarations: spelling
+either as `INTEGER PRIMARY KEY` would make the column an alias for the rowid.
+Doris and StarRocks use their native `BOOLEAN` cast.
+
+BigQuery accepts `NUMERIC(p, s)` in column declarations but not in casts.
+Transpiling a parameterized `DECIMAL` or `NUMERIC` cast to BigQuery returns
+`UnsupportedDialectFeature` rather than silently dropping precision or scale.
+Unparameterized casts still generate `AS NUMERIC`.
+
 ### Identifier Quote Styles by Dialect
 
 | Quote Style | Dialects |
