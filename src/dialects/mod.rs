@@ -670,128 +670,152 @@ pub(crate) fn supports_ilike_builtin(d: Dialect) -> bool {
 /// - Type mapping (e.g., `TEXT` → `STRING` for BigQuery)
 /// - Function name mapping (e.g., `NOW()` → `CURRENT_TIMESTAMP()`)
 /// - ILIKE → LIKE with LOWER() wrapping for dialects that don't support ILIKE
+///
+/// The walk is recursive: every query block reachable from the statement — CTE
+/// bodies, derived tables, set-operation branches, and subqueries inside
+/// expressions — is rewritten, and every expression slot of each block is
+/// visited (`SELECT` list, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
+/// `JOIN … ON`, `QUALIFY`, window definitions and pagination).
+///
+/// Rewriting only the outermost block left the source dialect's constructs
+/// inside a derived table or a subquery, where the target engine then rejected
+/// them (`SELECT * FROM (SELECT a FROM t WHERE a ILIKE 'x') AS s` reached MySQL
+/// with `ILIKE` intact). The previous code compensated with a second walk that
+/// ran only for the T-SQL family and Oracle and covered three rules; a single
+/// traversal is both smaller and complete.
 #[must_use]
 pub fn transform(statement: &Statement, from: Dialect, to: Dialect) -> Statement {
     if from == to {
         return statement.clone();
     }
     let mut stmt = statement.clone();
-    transform_statement(&mut stmt, to);
+    transform_statement(&mut stmt, to, false);
     // CR-027: for the T-SQL family, rewrite any correlated `GROUP BY` whose
     // key list is a pure outer reference (SQL Server code 164). This walks the
     // whole statement tree — including subqueries — because the offending
-    // grouping is typically nested inside a correlated scalar subquery that the
-    // shallow `transform_statement` pass never visits.
+    // grouping is typically nested inside a correlated scalar subquery.
     if is_tsql_family(to) {
         fix_group_by_outer_refs_stmt(&mut stmt);
-    }
-    // CR-031 (PSQ-3306/3307/3309): the shallow `transform_statement` pass only
-    // rewrites the outermost query block, so the LIMIT/OFFSET lowering, the
-    // no-op nested `ORDER BY` removal, and the aggregate `FILTER` lowering are
-    // skipped inside derived tables, CTEs, subqueries, and set-operation
-    // branches. This walk applies them at every level. It runs only for the
-    // T-SQL family and Oracle — the sole targets that need these rewrites — so
-    // every other dialect pair is left byte-for-byte unchanged.
-    if is_tsql_family(to) || matches!(to, Dialect::Oracle) {
-        transform_nested_blocks(&mut stmt, to, false);
     }
     stmt
 }
 
-fn transform_statement(statement: &mut Statement, target: Dialect) {
+/// Rewrite one statement, every block nested in it, and every expression slot.
+///
+/// `is_subquery` is true for a block reached through a CTE, a derived table, a
+/// set-operation branch or an expression subquery. Only the rule that applies
+/// exclusively to nested blocks — removing a T-SQL no-op `ORDER BY`, which SQL
+/// Server rejects in a derived table (error 1033) — depends on it. Every other
+/// rule applies at every depth.
+fn transform_statement(statement: &mut Statement, target: Dialect, is_subquery: bool) {
     match statement {
-        Statement::Select(sel) => {
-            // Transform LIMIT / TOP / FETCH FIRST for the target dialect
-            transform_limit(sel, target);
-            // Transform identifier quoting for the target dialect
-            transform_quotes_in_select(sel, target);
-
-            for item in &mut sel.columns {
-                if let SelectItem::Expr { expr, .. } = item {
-                    *expr = transform_expr(expr.clone(), target);
-                }
+        Statement::Select(sel) => transform_select(sel, target, is_subquery),
+        Statement::SetOperation(setop) => {
+            transform_statement(&mut setop.left, target, true);
+            transform_statement(&mut setop.right, target, true);
+            for item in &mut setop.order_by {
+                transform_expr_owned(&mut item.expr, target);
             }
-            if let Some(wh) = &mut sel.where_clause {
-                *wh = transform_expr(wh.clone(), target);
-            }
-            for gb in &mut sel.group_by {
-                *gb = transform_expr(gb.clone(), target);
-            }
-            if let Some(having) = &mut sel.having {
-                *having = transform_expr(having.clone(), target);
+            for expr in [&mut setop.limit, &mut setop.offset].into_iter().flatten() {
+                transform_expr_owned(expr, target);
             }
         }
         Statement::Insert(ins) => {
-            if let InsertSource::Values(rows) = &mut ins.source {
-                for row in rows {
-                    for val in row {
-                        *val = transform_expr(val.clone(), target);
+            match &mut ins.source {
+                InsertSource::Values(rows) => {
+                    for row in rows {
+                        for value in row {
+                            transform_expr_owned(value, target);
+                        }
                     }
                 }
+                InsertSource::Query(query) => transform_statement(query, target, true),
+                InsertSource::Default => {}
             }
-            // Transform RETURNING expressions
-            for item in &mut ins.returning {
-                if let SelectItem::Expr { expr, .. } = item {
-                    *expr = transform_expr(expr.clone(), target);
+            if let Some(OnConflict {
+                action: ConflictAction::DoUpdate(assignments),
+                ..
+            }) = &mut ins.on_conflict
+            {
+                for (_, value) in assignments {
+                    transform_expr_owned(value, target);
                 }
             }
+            transform_select_items(&mut ins.returning, target);
         }
         Statement::Update(upd) => {
             if let Some(from) = &mut upd.from {
-                transform_nested_table_source(&mut from.source, target);
+                transform_table_source(&mut from.source, target);
             }
             for join in &mut upd.joins {
-                transform_nested_table_source(&mut join.table, target);
-                transform_quotes_in_table_source(&mut join.table, target);
+                transform_table_source(&mut join.table, target);
                 if let Some(on) = &mut join.on {
-                    *on = transform_expr(on.clone(), target);
+                    transform_expr_owned(on, target);
                 }
             }
-            for (_, val) in &mut upd.assignments {
-                *val = transform_expr(val.clone(), target);
+            for (_, value) in &mut upd.assignments {
+                transform_expr_owned(value, target);
             }
-            if let Some(wh) = &mut upd.where_clause {
-                *wh = transform_expr(wh.clone(), target);
+            if let Some(where_clause) = &mut upd.where_clause {
+                transform_expr_owned(where_clause, target);
             }
-            // Transform RETURNING expressions
-            for item in &mut upd.returning {
-                if let SelectItem::Expr { expr, .. } = item {
-                    *expr = transform_expr(expr.clone(), target);
-                }
-            }
+            transform_select_items(&mut upd.returning, target);
         }
         Statement::Delete(del) => {
-            if let Some(wh) = &mut del.where_clause {
-                *wh = transform_expr(wh.clone(), target);
+            if let Some(using) = &mut del.using {
+                transform_table_source(&mut using.source, target);
             }
-            // Transform RETURNING expressions
-            for item in &mut del.returning {
-                if let SelectItem::Expr { expr, .. } = item {
-                    *expr = transform_expr(expr.clone(), target);
-                }
+            if let Some(where_clause) = &mut del.where_clause {
+                transform_expr_owned(where_clause, target);
             }
+            transform_select_items(&mut del.returning, target);
         }
         // DDL: map data types in CREATE TABLE column definitions
         Statement::CreateTable(ct) => {
             for property in &mut ct.with_properties {
-                property.value = transform_expr(property.value.clone(), target);
+                transform_expr_owned(&mut property.value, target);
             }
             for col in &mut ct.columns {
                 col.data_type = map_data_type(col.data_type.clone(), target);
                 if let Some(default) = &mut col.default {
-                    *default = transform_expr(default.clone(), target);
+                    transform_expr_owned(default, target);
                 }
             }
             // Transform constraints (CHECK expressions)
             for constraint in &mut ct.constraints {
                 if let TableConstraint::Check { expr, .. } = constraint {
-                    *expr = transform_expr(expr.clone(), target);
+                    transform_expr_owned(expr, target);
                 }
             }
             // Transform AS SELECT subquery
             if let Some(as_select) = &mut ct.as_select {
-                transform_statement(as_select, target);
+                transform_statement(as_select, target, true);
             }
+        }
+        Statement::CreateView(view) => transform_statement(&mut view.query, target, true),
+        Statement::Explain(explain) => transform_statement(&mut explain.statement, target, true),
+        Statement::Merge(merge) => {
+            transform_table_source(&mut merge.source, target);
+            transform_expr_owned(&mut merge.on, target);
+            for clause in &mut merge.clauses {
+                if let Some(condition) = &mut clause.condition {
+                    transform_expr_owned(condition, target);
+                }
+                match &mut clause.action {
+                    MergeAction::Update(assignments) => {
+                        for (_, value) in assignments {
+                            transform_expr_owned(value, target);
+                        }
+                    }
+                    MergeAction::Insert { values, .. } => {
+                        for value in values {
+                            transform_expr_owned(value, target);
+                        }
+                    }
+                    MergeAction::InsertRow | MergeAction::Delete => {}
+                }
+            }
+            transform_select_items(&mut merge.output, target);
         }
         // DDL: map data types in ALTER TABLE ADD COLUMN
         Statement::AlterTable(alt) => {
@@ -800,7 +824,7 @@ fn transform_statement(statement: &mut Statement, target: Dialect) {
                     AlterTableAction::AddColumn(col) => {
                         col.data_type = map_data_type(col.data_type.clone(), target);
                         if let Some(default) = &mut col.default {
-                            *default = transform_expr(default.clone(), target);
+                            transform_expr_owned(default, target);
                         }
                     }
                     AlterTableAction::AlterColumnType { data_type, .. } => {
@@ -810,10 +834,89 @@ fn transform_statement(statement: &mut Statement, target: Dialect) {
                 }
             }
         }
+        Statement::Expression(expr) => transform_expr_owned(expr, target),
         _ => {}
     }
 }
 
+/// Rewrite a SELECT block: nested statements first, then its own clauses.
+///
+/// The old pass rewrote only the `SELECT` list, `WHERE`, `GROUP BY` and
+/// `HAVING`; `ORDER BY`, `JOIN … ON`, `QUALIFY` and the window definitions kept
+/// the source dialect's syntax even in the outermost block.
+fn transform_select(sel: &mut SelectStatement, target: Dialect, is_subquery: bool) {
+    for cte in &mut sel.ctes {
+        transform_statement(&mut cte.query, target, true);
+    }
+    if let Some(from) = &mut sel.from {
+        transform_table_source(&mut from.source, target);
+    }
+    for join in &mut sel.joins {
+        transform_table_source(&mut join.table, target);
+    }
+
+    // Clause-level rewrites (LIMIT → TOP / FETCH, identifier quoting) for this
+    // block. Every block is rewritten once, at its own level; there is no
+    // separate outermost / nested split.
+    transform_limit(sel, target);
+    transform_quotes_in_select(sel, target);
+
+    transform_select_items(&mut sel.columns, target);
+    if let Some(where_clause) = &mut sel.where_clause {
+        transform_expr_owned(where_clause, target);
+    }
+    for expr in &mut sel.group_by {
+        transform_expr_owned(expr, target);
+    }
+    if let Some(having) = &mut sel.having {
+        transform_expr_owned(having, target);
+    }
+    for item in &mut sel.order_by {
+        transform_expr_owned(&mut item.expr, target);
+    }
+    if let Some(qualify) = &mut sel.qualify {
+        transform_expr_owned(qualify, target);
+    }
+    for join in &mut sel.joins {
+        if let Some(on) = &mut join.on {
+            transform_expr_owned(on, target);
+        }
+    }
+    for window in &mut sel.window_definitions {
+        transform_window_spec(&mut window.spec, target);
+    }
+    if let Some(top) = &mut sel.top {
+        transform_boxed_expr(top, target);
+    }
+    for expr in [&mut sel.limit, &mut sel.offset, &mut sel.fetch_first]
+        .into_iter()
+        .flatten()
+    {
+        transform_expr_owned(expr, target);
+    }
+
+    // CR-031 (PSQ-3307): drop a no-op `ORDER BY` in a nested T-SQL block. This
+    // runs after `transform_limit`, so a paginated subquery — now carrying
+    // `TOP` or `OFFSET`/`FETCH` — keeps its `ORDER BY`; only an `ORDER BY` with
+    // no row-limiting clause (which cannot affect the outer result) is removed.
+    if is_subquery
+        && is_tsql_family(target)
+        && !sel.order_by.is_empty()
+        && sel.top.is_none()
+        && sel.limit.is_none()
+        && sel.offset.is_none()
+        && sel.fetch_first.is_none()
+    {
+        sel.order_by.clear();
+    }
+
+    // CR-031 (PSQ-3309, secondary): aggregate `FILTER (WHERE p)` is lowered to
+    // the `CASE` form on the targets that have no `FILTER` clause. The walk
+    // reaches every level now, so this applies at every level too.
+    if is_tsql_family(target) || matches!(target, Dialect::Oracle) {
+        lower_agg_filter_in_select(sel);
+    }
+}
 // ═══════════════════════════════════════════════════════════════════════════
 // CR-027: correlated GROUP BY on a pure outer reference (T-SQL code 164)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1105,169 +1208,126 @@ fn columns_match(a: &Expr, b: &Expr) -> bool {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// CR-031 (PSQ-3306 / PSQ-3307 / PSQ-3309): nested-block dialect transforms
+// Nested blocks, table sources and expression slots
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// `transform_statement` only rewrites the outermost query block, so three
-// PostgreSQL→backend conversions are silently skipped when the relevant clause
-// is nested inside a derived table, CTE, subquery, or set-operation branch:
-//
-//   1. PSQ-3306 — `LIMIT … OFFSET …` is not lowered to the target's `TOP` /
-//      `OFFSET … ROWS FETCH …` form, so T-SQL and Oracle reject the invalid
-//      `LIMIT … OFFSET … ROWS` hybrid the generator emits from the untouched
-//      PostgreSQL shape.
-//   2. PSQ-3307 — a *no-op* `ORDER BY` (one with no `TOP`/`LIMIT`/`OFFSET`/
-//      `FETCH`) left in a derived table / subquery is rejected by SQL Server
-//      (error 1033). It cannot affect the outer result, so it is dropped for
-//      the T-SQL family; PostgreSQL and Oracle accept it and are left alone.
-//   3. PSQ-3309 (secondary) — an aggregate `FILTER (WHERE p)` is emitted
-//      verbatim; T-SQL and Oracle have no `FILTER` clause and reject it, so it
-//      is lowered to the equivalent `agg(CASE WHEN p THEN … END)`.
-//
-// The walk mirrors the CR-027 `fix_group_by_outer_refs_stmt` deep walk (the
-// crate's established pattern for reaching nested query blocks). `is_subquery`
-// is `false` for the top-level statement — whose outermost SELECT was already
-// handled by `transform_statement` — and becomes `true` as soon as the walk
-// descends into any nested block, which is where the LIMIT/OFFSET and ORDER BY
-// rewrites apply. The FILTER lowering applies at every level.
+// Every query block and every expression slot is rewritten by a single walk
+// (`transform_statement`); these are the pieces that reach the nested
+// statements and the expression containers the old pass skipped.
+// ═══════════════════════════════════════════════════════════════════════════
 
-/// Recursively apply the CR-031 nested-block transforms to every query block
-/// reachable from `stmt`.
-fn transform_nested_blocks(stmt: &mut Statement, target: Dialect, is_subquery: bool) {
-    match stmt {
-        Statement::Select(sel) => transform_nested_select(sel, target, is_subquery),
-        Statement::SetOperation(setop) => {
-            transform_nested_blocks(&mut setop.left, target, true);
-            transform_nested_blocks(&mut setop.right, target, true);
-        }
-        Statement::Insert(ins) => {
-            if let InsertSource::Query(query) = &mut ins.source {
-                transform_nested_blocks(query, target, true);
-            }
-        }
-        Statement::CreateTable(ct) => {
-            if let Some(as_select) = &mut ct.as_select {
-                transform_nested_blocks(as_select, target, true);
-            }
-        }
-        Statement::CreateView(view) => transform_nested_blocks(&mut view.query, target, true),
-        Statement::Explain(explain) => {
-            transform_nested_blocks(&mut explain.statement, target, true);
-        }
-        _ => {}
-    }
-}
-
-/// Descend into a SELECT's nested statements, then apply the three CR-031
-/// rewrites to this node.
-fn transform_nested_select(sel: &mut SelectStatement, target: Dialect, is_subquery: bool) {
-    // Recurse into nested statements first (CTEs, derived tables, JOINs, and any
-    // subqueries embedded in projections / predicates / ORDER BY).
-    for cte in &mut sel.ctes {
-        transform_nested_blocks(&mut cte.query, target, true);
-    }
-    if let Some(from) = &mut sel.from {
-        transform_nested_table_source(&mut from.source, target);
-    }
-    for join in &mut sel.joins {
-        transform_nested_table_source(&mut join.table, target);
-        if let Some(on) = &mut join.on {
-            transform_nested_in_expr(on, target);
-        }
-    }
-    for item in &mut sel.columns {
-        if let SelectItem::Expr { expr, .. } = item {
-            transform_nested_in_expr(expr, target);
-        }
-    }
-    if let Some(where_clause) = &mut sel.where_clause {
-        transform_nested_in_expr(where_clause, target);
-    }
-    for gb in &mut sel.group_by {
-        transform_nested_in_expr(gb, target);
-    }
-    if let Some(having) = &mut sel.having {
-        transform_nested_in_expr(having, target);
-    }
-    if let Some(qualify) = &mut sel.qualify {
-        transform_nested_in_expr(qualify, target);
-    }
-    for order in &mut sel.order_by {
-        transform_nested_in_expr(&mut order.expr, target);
-    }
-
-    // Fix 1 (PSQ-3306): lower LIMIT / OFFSET for a *nested* SELECT. The
-    // outermost SELECT was already handled by `transform_statement`, so only
-    // nested blocks are touched here — avoiding a double application.
-    if is_subquery {
-        transform_limit(sel, target);
-    }
-
-    // Fix 2 (PSQ-3307): drop a no-op `ORDER BY` in a nested T-SQL block. This
-    // runs *after* `transform_limit`, so a paginated subquery — now carrying
-    // `TOP` or `OFFSET`/`FETCH` — keeps its `ORDER BY`; only an `ORDER BY` with
-    // no row-limiting clause (which cannot affect the outer result) is removed.
-    if is_subquery
-        && is_tsql_family(target)
-        && !sel.order_by.is_empty()
-        && sel.top.is_none()
-        && sel.limit.is_none()
-        && sel.offset.is_none()
-        && sel.fetch_first.is_none()
-    {
-        sel.order_by.clear();
-    }
-
-    // Fix 3 (PSQ-3309, secondary): lower aggregate `FILTER (WHERE p)` for the
-    // T-SQL family and Oracle at every level (the outermost SELECT included,
-    // since `transform_expr` does not lower `FILTER`).
-    lower_agg_filter_in_select(sel);
-}
-
-/// Recurse into a table source, descending into derived-table subqueries.
-fn transform_nested_table_source(source: &mut TableSource, target: Dialect) {
+/// Rewrite a table source, descending into any derived table it wraps.
+fn transform_table_source(source: &mut TableSource, target: Dialect) {
     match source {
-        TableSource::Subquery { query, .. } => transform_nested_blocks(query, target, true),
-        TableSource::Lateral { source } => transform_nested_table_source(source, target),
-        TableSource::Pivot { source, .. } | TableSource::Unpivot { source, .. } => {
-            transform_nested_table_source(source, target);
+        TableSource::Subquery { query, .. } => transform_statement(query, target, true),
+        TableSource::TableFunction { args, .. } => {
+            for arg in args {
+                transform_expr_owned(arg, target);
+            }
         }
-        TableSource::Table(_) | TableSource::TableFunction { .. } | TableSource::Unnest { .. } => {}
+        TableSource::Unnest { expr, .. } => transform_boxed_expr(expr, target),
+        TableSource::Lateral { source } => transform_table_source(source, target),
+        TableSource::Pivot {
+            source,
+            aggregate,
+            in_values,
+            ..
+        } => {
+            transform_table_source(source, target);
+            transform_boxed_expr(aggregate, target);
+            for value in in_values {
+                transform_expr_owned(&mut value.value, target);
+            }
+        }
+        TableSource::Unpivot {
+            source, in_columns, ..
+        } => {
+            transform_table_source(source, target);
+            for value in in_columns {
+                transform_expr_owned(&mut value.value, target);
+            }
+        }
+        TableSource::Table(_) => {}
     }
 }
 
-/// Recurse into every subquery embedded anywhere in `expr`. Structural
-/// recursion through composite expressions is handled by [`Expr::transform`];
-/// this only needs to intercept the three statement-bearing variants (the same
-/// technique as the CR-027 walk).
-fn transform_nested_in_expr(expr: &mut Expr, target: Dialect) {
+/// Rewrite the expressions of a `SELECT`-style item list (projection or
+/// `RETURNING`).
+fn transform_select_items(items: &mut [SelectItem], target: Dialect) {
+    for item in items {
+        if let SelectItem::Expr { expr, .. } = item {
+            transform_expr_owned(expr, target);
+        }
+    }
+}
+
+fn transform_expr_owned(expr: &mut Expr, target: Dialect) {
     let taken = std::mem::replace(expr, Expr::Null);
-    *expr = taken.transform(&|e| match e {
-        Expr::Subquery(mut query) => {
-            transform_nested_blocks(&mut query, target, true);
-            Expr::Subquery(query)
-        }
-        Expr::Exists {
-            mut subquery,
-            negated,
-        } => {
-            transform_nested_blocks(&mut subquery, target, true);
-            Expr::Exists { subquery, negated }
-        }
-        Expr::InSubquery {
-            expr,
-            mut subquery,
-            negated,
-        } => {
-            transform_nested_blocks(&mut subquery, target, true);
-            Expr::InSubquery {
-                expr,
-                subquery,
-                negated,
+    *expr = transform_expr(taken, target);
+}
+
+fn transform_boxed_expr(expr: &mut Box<Expr>, target: Dialect) {
+    let taken = std::mem::replace(&mut **expr, Expr::Null);
+    **expr = transform_expr(taken, target);
+}
+
+/// Rewrite the expressions inside a window specification that is stored in
+/// place (a named `WINDOW` definition).
+fn transform_window_spec(spec: &mut WindowSpec, target: Dialect) {
+    for expr in &mut spec.partition_by {
+        transform_expr_owned(expr, target);
+    }
+    for item in &mut spec.order_by {
+        transform_expr_owned(&mut item.expr, target);
+    }
+    if let Some(frame) = &mut spec.frame {
+        for bound in std::iter::once(&mut frame.start).chain(frame.end.iter_mut()) {
+            match bound {
+                WindowFrameBound::Preceding(Some(expr))
+                | WindowFrameBound::Following(Some(expr)) => transform_boxed_expr(expr, target),
+                WindowFrameBound::Preceding(None)
+                | WindowFrameBound::Following(None)
+                | WindowFrameBound::CurrentRow => {}
             }
+        }
+    }
+}
+
+/// Rewrite the expressions inside an owned window specification (the `OVER (…)`
+/// of a function call).
+fn transform_window_spec_exprs(spec: WindowSpec, recurse: &dyn Fn(Expr) -> Expr) -> WindowSpec {
+    WindowSpec {
+        window_ref: spec.window_ref,
+        partition_by: spec.partition_by.into_iter().map(recurse).collect(),
+        order_by: spec
+            .order_by
+            .into_iter()
+            .map(|item| OrderByItem {
+                expr: recurse(item.expr),
+                ..item
+            })
+            .collect(),
+        frame: spec.frame.map(|frame| WindowFrame {
+            kind: frame.kind,
+            start: transform_frame_bound(frame.start, recurse),
+            end: frame.end.map(|bound| transform_frame_bound(bound, recurse)),
+        }),
+    }
+}
+
+fn transform_frame_bound(
+    bound: WindowFrameBound,
+    recurse: &dyn Fn(Expr) -> Expr,
+) -> WindowFrameBound {
+    match bound {
+        WindowFrameBound::Preceding(Some(expr)) => {
+            WindowFrameBound::Preceding(Some(Box::new(recurse(*expr))))
+        }
+        WindowFrameBound::Following(Some(expr)) => {
+            WindowFrameBound::Following(Some(Box::new(recurse(*expr))))
         }
         other => other,
-    });
+    }
 }
 
 // ── Fix 3: aggregate FILTER (WHERE p) → agg(CASE WHEN p THEN … END) ──────────
@@ -1454,17 +1514,6 @@ enum ExprScope {
     TypedOperand,
 }
 
-impl ExprScope {
-    fn map_remaining_children(self, expr: Expr, recurse: &dyn Fn(Expr) -> Expr) -> Expr {
-        // Typed operands historically used Expr::transform, which also visits
-        // containers such as CASE. Keep that coverage local to those operands.
-        match self {
-            Self::TypedOperand => expr.transform_children_shallow(recurse),
-            Self::Dialect => expr,
-        }
-    }
-}
-
 /// Transform an expression for the target dialect.
 fn transform_expr(expr: Expr, target: Dialect) -> Expr {
     transform_expr_in_scope(expr, target, ExprScope::Dialect)
@@ -1490,8 +1539,14 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
                 args: new_args,
                 distinct,
                 filter: filter.map(|f| Box::new(recurse(*f))),
-                over,
-                order_by,
+                over: over.map(|spec| transform_window_spec_exprs(spec, &recurse)),
+                order_by: order_by
+                    .into_iter()
+                    .map(|item| OrderByItem {
+                        expr: recurse(item.expr),
+                        ..item
+                    })
+                    .collect(),
                 within_group,
             }
         }
@@ -1502,7 +1557,7 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
             Expr::TypedFunction {
                 func: transformed_func,
                 filter: filter.map(|f| Box::new(recurse(*f))),
-                over,
+                over: over.map(|spec| transform_window_spec_exprs(spec, &recurse)),
             }
         }
         // ILIKE → LOWER(expr) LIKE LOWER(pattern) for non-supporting dialects
@@ -1663,8 +1718,37 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
             expr: Box::new(recurse(*expr)),
         },
         Expr::Nested(inner) => Expr::Nested(Box::new(recurse(*inner))),
+        // A subquery is a query block of its own: its CTEs, joins, ORDER BY
+        // and clauses need the same rewrite as any other block.
+        Expr::Subquery(mut query) => {
+            transform_statement(&mut query, target, true);
+            Expr::Subquery(query)
+        }
+        Expr::Exists {
+            mut subquery,
+            negated,
+        } => {
+            transform_statement(&mut subquery, target, true);
+            Expr::Exists { subquery, negated }
+        }
+        Expr::InSubquery {
+            expr,
+            mut subquery,
+            negated,
+        } => {
+            transform_statement(&mut subquery, target, true);
+            Expr::InSubquery {
+                expr: Box::new(recurse(*expr)),
+                subquery,
+                negated,
+            }
+        }
         col @ Expr::Column { .. } => transform_column_quotes(col, target),
-        other => scope.map_remaining_children(other, &recurse),
+        // Every remaining container (CASE, IN lists, BETWEEN, array/struct
+        // constructors, aliases, …) is traversed too. It used to be returned
+        // unchanged here, which is why `CASE WHEN a ILIKE 'x'` reached MySQL
+        // with `ILIKE` intact.
+        other => other.transform_children_shallow(&recurse),
     }
 }
 
@@ -2097,84 +2181,17 @@ fn transform_column_quotes(expr: Expr, target: Dialect) -> Expr {
     }
 }
 
-fn transform_quotes(expr: Expr, target: Dialect) -> Expr {
-    match expr {
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(transform_quotes(*left, target)),
-            op,
-            right: Box::new(transform_quotes(*right, target)),
-        },
-        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-            op,
-            expr: Box::new(transform_quotes(*expr, target)),
-        },
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            filter,
-            over,
-            order_by,
-            within_group,
-        } => Expr::Function {
-            name,
-            args: args
-                .into_iter()
-                .map(|a| transform_quotes(a, target))
-                .collect(),
-            distinct,
-            filter: filter.map(|f| Box::new(transform_quotes(*f, target))),
-            over,
-            order_by,
-            within_group,
-        },
-        Expr::TypedFunction { func, filter, over } => Expr::TypedFunction {
-            func: func.transform_children(&|e| transform_column_quotes(e, target)),
-            filter: filter.map(|f| Box::new(transform_quotes(*f, target))),
-            over,
-        },
-        Expr::Nested(inner) => Expr::Nested(Box::new(transform_quotes(*inner, target))),
-        Expr::Alias { expr, name } => Expr::Alias {
-            expr: Box::new(transform_quotes(*expr, target)),
-            name,
-        },
-        other => transform_column_quotes(other, target),
-    }
-}
-
-/// Transform quoting for all identifier-bearing nodes inside a SELECT.
+/// Rewrite the quoting of this block's table references.
+///
+/// Identifiers inside expressions are rewritten by [`transform_expr`] (its
+/// `Column` arm calls `transform_column_quotes`), which visits every slot and
+/// container; this only handles the parts of a block that are not expressions.
 fn transform_quotes_in_select(sel: &mut SelectStatement, target: Dialect) {
-    // Columns in the select list
-    for item in &mut sel.columns {
-        if let SelectItem::Expr { expr, .. } = item {
-            *expr = transform_quotes(expr.clone(), target);
-        }
-    }
-    // WHERE
-    if let Some(wh) = &mut sel.where_clause {
-        *wh = transform_quotes(wh.clone(), target);
-    }
-    // GROUP BY
-    for gb in &mut sel.group_by {
-        *gb = transform_quotes(gb.clone(), target);
-    }
-    // HAVING
-    if let Some(having) = &mut sel.having {
-        *having = transform_quotes(having.clone(), target);
-    }
-    // ORDER BY
-    for ob in &mut sel.order_by {
-        ob.expr = transform_quotes(ob.expr.clone(), target);
-    }
-    // Table refs (FROM, JOINs)
     if let Some(from) = &mut sel.from {
         transform_quotes_in_table_source(&mut from.source, target);
     }
     for join in &mut sel.joins {
         transform_quotes_in_table_source(&mut join.table, target);
-        if let Some(on) = &mut join.on {
-            *on = transform_quotes(on.clone(), target);
-        }
     }
 }
 

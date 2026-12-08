@@ -713,8 +713,14 @@ fn transform_expr_plugin_in_scope(
                 args: new_args,
                 distinct,
                 filter: filter.map(|f| Box::new(recurse(*f))),
-                over,
-                order_by,
+                over: over.map(|spec| super::transform_window_spec_exprs(spec, &recurse)),
+                order_by: order_by
+                    .into_iter()
+                    .map(|item| crate::ast::OrderByItem {
+                        expr: recurse(item.expr),
+                        ..item
+                    })
+                    .collect(),
                 within_group,
             }
         }
@@ -786,7 +792,7 @@ fn transform_expr_plugin_in_scope(
                 table_quote_style: new_tqs,
             }
         }
-        other => scope.map_remaining_children(other, &recurse),
+        other => other.transform_children_shallow(&recurse),
     }
 }
 
