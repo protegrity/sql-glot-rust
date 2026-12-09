@@ -3025,6 +3025,11 @@ impl Generator {
                 negated,
                 escape,
             } => {
+                if self.is_tsql_family() {
+                    self.unsupported.get_or_insert_with(|| {
+                        "ILIKE pattern or ESCAPE has no proven T-SQL LIKE translation".into()
+                    });
+                }
                 self.gen_expr(expr);
                 if *negated {
                     self.write(" ");
@@ -3045,6 +3050,11 @@ impl Generator {
                 negated,
                 escape,
             } => {
+                if self.is_tsql_family() {
+                    self.unsupported.get_or_insert_with(|| {
+                        "SIMILAR TO pattern or ESCAPE has no proven T-SQL LIKE translation".into()
+                    });
+                }
                 self.gen_expr(expr);
                 if *negated {
                     self.write(" ");

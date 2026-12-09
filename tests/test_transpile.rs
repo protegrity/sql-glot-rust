@@ -3306,13 +3306,13 @@ fn test_pg_to_tsql_timestamp_type() {
     );
 }
 
-// ── Change 5: String Concatenation → CONCAT() ──────────────────────────────
+// PostgreSQL text concatenation propagates NULL; SQL Server CONCAT does not.
 
 #[test]
 fn test_pg_to_tsql_concat_operator() {
     validate_with_dialect(
         "SELECT a || b FROM t",
-        "SELECT CONCAT(a, b) FROM t",
+        "SELECT (CAST(a AS NVARCHAR(MAX)) + CAST(b AS NVARCHAR(MAX))) FROM t",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -3322,8 +3322,36 @@ fn test_pg_to_tsql_concat_operator() {
 fn test_pg_to_tsql_concat_chain() {
     validate_with_dialect(
         "SELECT a || b || c FROM t",
-        "SELECT CONCAT(a, b, c) FROM t",
+        "SELECT (CAST(a AS NVARCHAR(MAX)) + CAST(b AS NVARCHAR(MAX)) + CAST(c AS NVARCHAR(MAX))) FROM t",
         Dialect::Postgres,
+        Dialect::Tsql,
+    );
+}
+
+#[test]
+fn test_pg_to_tsql_nullable_join_key() {
+    validate_with_dialect(
+        "SELECT a.id FROM a JOIN b ON a.prefix || a.code = b.code",
+        "SELECT a.id FROM a INNER JOIN b ON (CAST(a.prefix AS NVARCHAR(MAX)) + CAST(a.code AS NVARCHAR(MAX))) = b.code",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT NULL || 'x', '' || 'x'",
+        "SELECT (CAST(NULL AS VARCHAR(MAX)) + CAST('x' AS VARCHAR(MAX))), (CAST('' AS VARCHAR(MAX)) + CAST('x' AS VARCHAR(MAX)))",
+        Dialect::Postgres,
+        Dialect::Fabric,
+    );
+    validate_with_dialect(
+        "SELECT CONCAT(a, b) FROM t",
+        "SELECT CONCAT(a, b) FROM t",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a || b FROM t",
+        "SELECT CONCAT(a, b) FROM t",
+        Dialect::Oracle,
         Dialect::Tsql,
     );
 }
@@ -3419,6 +3447,63 @@ fn test_pg_to_tsql_similar_to() {
         Dialect::Postgres,
         Dialect::Tsql,
     );
+    validate_with_dialect(
+        "SELECT x FROM t WHERE x NOT SIMILAR TO 'v!(%!)' ESCAPE '!'",
+        "SELECT x FROM t WHERE x NOT LIKE 'v(%)'",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+}
+
+#[test]
+fn test_pg_to_tsql_view_rejects_non_like_similar_patterns() {
+    for (pattern, escape) in [
+        ("'(alpha|beta)'", ""),
+        ("'[abc]+'", ""),
+        ("p", ""),
+        (r"'\d%'", ""),
+        ("'abc%'", " ESCAPE marker"),
+    ] {
+        let sql =
+            format!("CREATE VIEW v AS SELECT x FROM t WHERE x NOT SIMILAR TO {pattern}{escape}");
+        for target in [Dialect::Tsql, Dialect::Fabric] {
+            assert!(
+                matches!(
+                    transpile(&sql, Dialect::Postgres, target),
+                    Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("SIMILAR TO")
+                ),
+                "{sql} => {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_pg_to_tsql_ilike_preserves_literal_brackets_and_escape() {
+    for (predicate, expected) in [
+        ("ILIKE 'Box[12]%'", "LIKE LOWER('Box[[]12]%')"),
+        (r"NOT ILIKE '\_%'", "NOT LIKE LOWER('[_]%')"),
+        (r"ILIKE '\\_%'", r"LIKE LOWER('\_%')"),
+        (r"ILIKE E'\\_%'", "LIKE LOWER('[_]%')"),
+        ("ILIKE 'a!%!![b]' ESCAPE '!'", "LIKE LOWER('a[%]![[]b]')"),
+        (r"ILIKE '\_%' ESCAPE ''", r"LIKE LOWER('\_%')"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT x FROM a UNION SELECT x FROM b WHERE x {predicate}"),
+            &format!("SELECT x FROM a UNION SELECT x FROM b WHERE LOWER(x) {expected}"),
+            Dialect::Postgres,
+            Dialect::Tsql,
+        );
+    }
+    for predicate in ["ILIKE p", "ILIKE 'x%' ESCAPE marker", r"ILIKE 'x\'"] {
+        assert!(
+            matches!(
+                transpile(&format!("SELECT x FROM t WHERE x {predicate}"), Dialect::Postgres, Dialect::Tsql),
+                Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("ILIKE")
+            ),
+            "{predicate}"
+        );
+    }
 }
 
 // ── Change 10: ARRAY → Error ────────────────────────────────────────────────

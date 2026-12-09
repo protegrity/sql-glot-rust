@@ -689,7 +689,14 @@ pub fn transform(statement: &Statement, from: Dialect, to: Dialect) -> Statement
         return statement.clone();
     }
     let mut stmt = statement.clone();
-    transform_statement(&mut stmt, to, false);
+    transform_statement(
+        &mut stmt,
+        RewriteTarget {
+            source: from,
+            dialect: to,
+        },
+        false,
+    );
     // CR-027: for the T-SQL family, rewrite any correlated `GROUP BY` whose
     // key list is a pure outer reference (SQL Server code 164). This walks the
     // whole statement tree — including subqueries — because the offending
@@ -700,6 +707,12 @@ pub fn transform(statement: &Statement, from: Dialect, to: Dialect) -> Statement
     stmt
 }
 
+#[derive(Clone, Copy)]
+struct RewriteTarget {
+    source: Dialect,
+    dialect: Dialect,
+}
+
 /// Rewrite one statement, every block nested in it, and every expression slot.
 ///
 /// `is_subquery` is true for a block reached through a CTE, a derived table, a
@@ -707,7 +720,7 @@ pub fn transform(statement: &Statement, from: Dialect, to: Dialect) -> Statement
 /// exclusively to nested blocks — removing a T-SQL no-op `ORDER BY`, which SQL
 /// Server rejects in a derived table (error 1033) — depends on it. Every other
 /// rule applies at every depth.
-fn transform_statement(statement: &mut Statement, target: Dialect, is_subquery: bool) {
+fn transform_statement(statement: &mut Statement, target: RewriteTarget, is_subquery: bool) {
     match statement {
         Statement::Select(sel) => transform_select(sel, target, is_subquery),
         Statement::SetOperation(setop) => {
@@ -776,7 +789,7 @@ fn transform_statement(statement: &mut Statement, target: Dialect, is_subquery: 
                 transform_expr_owned(&mut property.value, target);
             }
             for col in &mut ct.columns {
-                col.data_type = map_data_type(col.data_type.clone(), target);
+                col.data_type = map_data_type(col.data_type.clone(), target.dialect);
                 if let Some(default) = &mut col.default {
                     transform_expr_owned(default, target);
                 }
@@ -822,13 +835,13 @@ fn transform_statement(statement: &mut Statement, target: Dialect, is_subquery: 
             for action in &mut alt.actions {
                 match action {
                     AlterTableAction::AddColumn(col) => {
-                        col.data_type = map_data_type(col.data_type.clone(), target);
+                        col.data_type = map_data_type(col.data_type.clone(), target.dialect);
                         if let Some(default) = &mut col.default {
                             transform_expr_owned(default, target);
                         }
                     }
                     AlterTableAction::AlterColumnType { data_type, .. } => {
-                        *data_type = map_data_type(data_type.clone(), target);
+                        *data_type = map_data_type(data_type.clone(), target.dialect);
                     }
                     _ => {}
                 }
@@ -844,7 +857,7 @@ fn transform_statement(statement: &mut Statement, target: Dialect, is_subquery: 
 /// The old pass rewrote only the `SELECT` list, `WHERE`, `GROUP BY` and
 /// `HAVING`; `ORDER BY`, `JOIN … ON`, `QUALIFY` and the window definitions kept
 /// the source dialect's syntax even in the outermost block.
-fn transform_select(sel: &mut SelectStatement, target: Dialect, is_subquery: bool) {
+fn transform_select(sel: &mut SelectStatement, target: RewriteTarget, is_subquery: bool) {
     for cte in &mut sel.ctes {
         transform_statement(&mut cte.query, target, true);
     }
@@ -858,8 +871,8 @@ fn transform_select(sel: &mut SelectStatement, target: Dialect, is_subquery: boo
     // Clause-level rewrites (LIMIT → TOP / FETCH, identifier quoting) for this
     // block. Every block is rewritten once, at its own level; there is no
     // separate outermost / nested split.
-    transform_limit(sel, target);
-    transform_quotes_in_select(sel, target);
+    transform_limit(sel, target.dialect);
+    transform_quotes_in_select(sel, target.dialect);
 
     transform_select_items(&mut sel.columns, target);
     if let Some(where_clause) = &mut sel.where_clause {
@@ -900,7 +913,7 @@ fn transform_select(sel: &mut SelectStatement, target: Dialect, is_subquery: boo
     // `TOP` or `OFFSET`/`FETCH` — keeps its `ORDER BY`; only an `ORDER BY` with
     // no row-limiting clause (which cannot affect the outer result) is removed.
     if is_subquery
-        && is_tsql_family(target)
+        && is_tsql_family(target.dialect)
         && !sel.order_by.is_empty()
         && sel.top.is_none()
         && sel.limit.is_none()
@@ -913,7 +926,7 @@ fn transform_select(sel: &mut SelectStatement, target: Dialect, is_subquery: boo
     // CR-031 (PSQ-3309, secondary): aggregate `FILTER (WHERE p)` is lowered to
     // the `CASE` form on the targets that have no `FILTER` clause. The walk
     // reaches every level now, so this applies at every level too.
-    if is_tsql_family(target) || matches!(target, Dialect::Oracle) {
+    if is_tsql_family(target.dialect) || matches!(target.dialect, Dialect::Oracle) {
         lower_agg_filter_in_select(sel);
     }
 }
@@ -1217,7 +1230,7 @@ fn columns_match(a: &Expr, b: &Expr) -> bool {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Rewrite a table source, descending into any derived table it wraps.
-fn transform_table_source(source: &mut TableSource, target: Dialect) {
+fn transform_table_source(source: &mut TableSource, target: RewriteTarget) {
     match source {
         TableSource::Subquery { query, .. } => transform_statement(query, target, true),
         TableSource::TableFunction { args, .. } => {
@@ -1253,7 +1266,7 @@ fn transform_table_source(source: &mut TableSource, target: Dialect) {
 
 /// Rewrite the expressions of a `SELECT`-style item list (projection or
 /// `RETURNING`).
-fn transform_select_items(items: &mut [SelectItem], target: Dialect) {
+fn transform_select_items(items: &mut [SelectItem], target: RewriteTarget) {
     for item in items {
         if let SelectItem::Expr { expr, .. } = item {
             transform_expr_owned(expr, target);
@@ -1261,19 +1274,19 @@ fn transform_select_items(items: &mut [SelectItem], target: Dialect) {
     }
 }
 
-fn transform_expr_owned(expr: &mut Expr, target: Dialect) {
+fn transform_expr_owned(expr: &mut Expr, target: RewriteTarget) {
     let taken = std::mem::replace(expr, Expr::Null);
     *expr = transform_expr(taken, target);
 }
 
-fn transform_boxed_expr(expr: &mut Box<Expr>, target: Dialect) {
+fn transform_boxed_expr(expr: &mut Box<Expr>, target: RewriteTarget) {
     let taken = std::mem::replace(&mut **expr, Expr::Null);
     **expr = transform_expr(taken, target);
 }
 
 /// Rewrite the expressions inside a window specification that is stored in
 /// place (a named `WINDOW` definition).
-fn transform_window_spec(spec: &mut WindowSpec, target: Dialect) {
+fn transform_window_spec(spec: &mut WindowSpec, target: RewriteTarget) {
     for expr in &mut spec.partition_by {
         transform_expr_owned(expr, target);
     }
@@ -1515,12 +1528,13 @@ enum ExprScope {
 }
 
 /// Transform an expression for the target dialect.
-fn transform_expr(expr: Expr, target: Dialect) -> Expr {
+fn transform_expr(expr: Expr, target: RewriteTarget) -> Expr {
     transform_expr_in_scope(expr, target, ExprScope::Dialect)
 }
 
-fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Expr {
-    let recurse = |e| transform_expr_in_scope(e, target, scope);
+fn transform_expr_in_scope(expr: Expr, rewrite: RewriteTarget, scope: ExprScope) -> Expr {
+    let target = rewrite.dialect;
+    let recurse = |e| transform_expr_in_scope(e, rewrite, scope);
     match expr {
         // Map function names across dialects
         Expr::Function {
@@ -1553,7 +1567,7 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
         // Recurse into typed function child expressions, with special handling
         // for date/time formatting functions that need format string conversion
         Expr::TypedFunction { func, filter, over } => {
-            let transformed_func = transform_typed_function(func, target, &recurse);
+            let transformed_func = transform_typed_function(func, rewrite, &recurse);
             Expr::TypedFunction {
                 func: transformed_func,
                 filter: filter.map(|f| Box::new(recurse(*f))),
@@ -1566,42 +1580,68 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
             pattern,
             negated,
             escape,
-        } if !supports_ilike_builtin(target) => Expr::Like {
-            expr: Box::new(Expr::TypedFunction {
-                func: TypedFunction::Lower {
-                    expr: Box::new(recurse(*expr)),
-                },
-                filter: None,
-                over: None,
-            }),
-            pattern: Box::new(Expr::TypedFunction {
-                func: TypedFunction::Lower {
-                    expr: Box::new(recurse(*pattern)),
-                },
-                filter: None,
-                over: None,
-            }),
-            negated,
-            escape: if scope == ExprScope::TypedOperand {
-                escape.map(|e| Box::new(recurse(*e)))
+        } if !supports_ilike_builtin(target) => {
+            let (pattern, escape) = if is_tsql_family(target) && rewrite.source == Dialect::Postgres
+            {
+                let Some(literal) =
+                    tsql_like_pattern(&pattern, escape.as_deref(), Some('\\'), false)
+                else {
+                    return Expr::ILike {
+                        expr,
+                        pattern,
+                        negated,
+                        escape,
+                    };
+                };
+                (literal, None)
             } else {
-                escape
-            },
-        },
-        // SIMILAR TO → LIKE for T-SQL (lossy: regex features dropped)
+                (
+                    recurse(*pattern),
+                    if scope == ExprScope::TypedOperand {
+                        escape.map(|e| Box::new(recurse(*e)))
+                    } else {
+                        escape
+                    },
+                )
+            };
+            let lower = |expr| {
+                Box::new(Expr::TypedFunction {
+                    func: TypedFunction::Lower {
+                        expr: Box::new(expr),
+                    },
+                    filter: None,
+                    over: None,
+                })
+            };
+            Expr::Like {
+                expr: lower(recurse(*expr)),
+                pattern: lower(pattern),
+                negated,
+                escape,
+            }
+        }
         Expr::SimilarTo {
             expr,
             pattern,
             negated,
             escape,
         } if is_tsql_family(target) => {
-            let transformed_pattern = recurse(*pattern);
-            let simplified = simplify_similar_to_pattern(&transformed_pattern);
+            let default_escape = (rewrite.source == Dialect::Postgres).then_some('\\');
+            let Some(literal) =
+                tsql_like_pattern(&pattern, escape.as_deref(), default_escape, true)
+            else {
+                return Expr::SimilarTo {
+                    expr,
+                    pattern,
+                    negated,
+                    escape,
+                };
+            };
             Expr::Like {
                 expr: Box::new(recurse(*expr)),
-                pattern: Box::new(simplified),
+                pattern: Box::new(literal),
                 negated,
-                escape,
+                escape: None,
             }
         }
         // Map data types in CAST / TRY_CAST
@@ -1613,6 +1653,17 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
             expr: Box::new(recurse(*expr)),
             data_type: map_data_type(data_type, target),
         },
+        concat @ Expr::BinaryOp {
+            op: BinaryOperator::Concat,
+            ..
+        } if is_tsql_family(target) && rewrite.source == Dialect::Postgres => {
+            let text_type = if target == Dialect::Fabric {
+                DataType::VarcharMax
+            } else {
+                DataType::NvarcharMax
+            };
+            Expr::Nested(Box::new(tsql_text_concat(concat, &text_type, &recurse)))
+        }
         // Recurse into binary ops, with T-SQL specific transforms
         Expr::BinaryOp { left, op, right } => {
             // Change 3: || → CONCAT() for T-SQL
@@ -1721,14 +1772,14 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
         // A subquery is a query block of its own: its CTEs, joins, ORDER BY
         // and clauses need the same rewrite as any other block.
         Expr::Subquery(mut query) => {
-            transform_statement(&mut query, target, true);
+            transform_statement(&mut query, rewrite, true);
             Expr::Subquery(query)
         }
         Expr::Exists {
             mut subquery,
             negated,
         } => {
-            transform_statement(&mut subquery, target, true);
+            transform_statement(&mut subquery, rewrite, true);
             Expr::Exists { subquery, negated }
         }
         Expr::InSubquery {
@@ -1736,7 +1787,7 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
             mut subquery,
             negated,
         } => {
-            transform_statement(&mut subquery, target, true);
+            transform_statement(&mut subquery, rewrite, true);
             Expr::InSubquery {
                 expr: Box::new(recurse(*expr)),
                 subquery,
@@ -1762,13 +1813,13 @@ fn transform_expr_in_scope(expr: Expr, target: Dialect, scope: ExprScope) -> Exp
 /// from the source dialect's convention to the target dialect's convention.
 fn transform_typed_function(
     func: TypedFunction,
-    target: Dialect,
+    rewrite: RewriteTarget,
     recurse: &dyn Fn(Expr) -> Expr,
 ) -> TypedFunction {
     match func {
         TypedFunction::TimeToStr { expr, format } => {
             let transformed_expr = Box::new(recurse(*expr));
-            let transformed_format = transform_format_expr(*format, target, recurse);
+            let transformed_format = transform_format_expr(*format, rewrite.dialect, recurse);
             TypedFunction::TimeToStr {
                 expr: transformed_expr,
                 format: Box::new(transformed_format),
@@ -1776,7 +1827,7 @@ fn transform_typed_function(
         }
         TypedFunction::StrToTime { expr, format } => {
             let transformed_expr = Box::new(recurse(*expr));
-            let transformed_format = transform_format_expr(*format, target, recurse);
+            let transformed_format = transform_format_expr(*format, rewrite.dialect, recurse);
             TypedFunction::StrToTime {
                 expr: transformed_expr,
                 format: Box::new(transformed_format),
@@ -1784,7 +1835,7 @@ fn transform_typed_function(
         }
         // For all other typed functions, just transform child expressions
         other => other.transform_children_shallow(&|e| {
-            transform_expr_in_scope(e, target, ExprScope::TypedOperand)
+            transform_expr_in_scope(e, rewrite, ExprScope::TypedOperand)
         }),
     }
 }
@@ -2231,6 +2282,26 @@ fn collect_concat_args(expr: &Expr, args: &mut Vec<Expr>) {
     }
 }
 
+/// SQL Server's text `+` propagates NULL. Cast each leaf once to avoid
+/// numeric addition and the 8,000-byte truncation of non-MAX operands.
+fn tsql_text_concat(expr: Expr, text_type: &DataType, recurse: &dyn Fn(Expr) -> Expr) -> Expr {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Concat,
+            right,
+        } => Expr::BinaryOp {
+            left: Box::new(tsql_text_concat(*left, text_type, recurse)),
+            op: BinaryOperator::Plus,
+            right: Box::new(tsql_text_concat(*right, text_type, recurse)),
+        },
+        other => Expr::Cast {
+            expr: Box::new(recurse(other)),
+            data_type: text_type.clone(),
+        },
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Interval arithmetic transform (Change 6: expr ± INTERVAL → DATEADD())
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2434,16 +2505,67 @@ fn datetime_field_to_tsql(field: &DateTimeField) -> Option<String> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// SIMILAR TO → LIKE pattern simplification (Change 9)
+// T-SQL LIKE pattern translation
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Simplify a SIMILAR TO pattern for use with LIKE.
-/// Strips regex features (|, (), +, *) that T-SQL LIKE doesn't support.
-fn simplify_similar_to_pattern(pattern: &Expr) -> Expr {
-    if let Expr::StringLiteral(s) = pattern {
-        let simplified = s.replace('|', "%").replace(['(', ')'], "");
-        Expr::StringLiteral(simplified)
-    } else {
-        pattern.clone()
+/// Encode literal wildcards using T-SQL bracket syntax, leaving only source
+/// `%` and `_` wildcards active. Patterns outside this subset stay in the AST
+/// so checked generation can reject them even inside a nested statement.
+fn tsql_like_pattern(
+    pattern: &Expr,
+    escape: Option<&Expr>,
+    default_escape: Option<char>,
+    similar_to: bool,
+) -> Option<Expr> {
+    let (Expr::StringLiteral(s) | Expr::NationalStringLiteral(s)) = pattern else {
+        return None;
+    };
+    let escape = match escape {
+        None => default_escape,
+        Some(Expr::StringLiteral(e) | Expr::NationalStringLiteral(e)) => {
+            let mut chars = e.chars();
+            let first = chars.next();
+            if chars.next().is_some() {
+                return None;
+            }
+            first
+        }
+        _ => return None,
+    };
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        let literal = if Some(c) == escape {
+            let quoted = chars.next()?;
+            // SIMILAR TO has regex escapes as well as quoting escapes.
+            if similar_to && (quoted.is_alphanumeric() || quoted == '"') {
+                return None;
+            }
+            quoted
+        } else {
+            if similar_to
+                && matches!(
+                    c,
+                    '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '\\'
+                )
+            {
+                return None;
+            }
+            if c != '[' {
+                result.push(c);
+                continue;
+            }
+            c
+        };
+        match literal {
+            '[' => result.push_str("[[]"),
+            '%' => result.push_str("[%]"),
+            '_' => result.push_str("[_]"),
+            other => result.push(other),
+        }
     }
+    Some(match pattern {
+        Expr::NationalStringLiteral(_) => Expr::NationalStringLiteral(result),
+        _ => Expr::StringLiteral(result),
+    })
 }

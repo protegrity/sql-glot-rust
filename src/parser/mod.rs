@@ -4,7 +4,7 @@ mod sql_parser;
 pub use sql_parser::Parser;
 
 use crate::ast::{DataType, Expr, Statement};
-use crate::dialects::{Dialect, is_tsql_family};
+use crate::dialects::Dialect;
 use crate::errors::Result;
 
 /// Parse a SQL string into a [`Statement`] AST using the given dialect.
@@ -14,9 +14,7 @@ use crate::errors::Result;
 /// Returns a [`SqlglotError`](crate::errors::SqlglotError) if the input
 /// is not valid SQL.
 pub fn parse(sql: &str, dialect: Dialect) -> Result<Statement> {
-    let mut parser =
-        Parser::new_with_bracket_identifiers(sql, is_tsql_family(dialect))?.with_dialect(dialect);
-    parser.parse_statement()
+    Parser::for_dialect(sql, dialect, false)?.parse_statement()
 }
 
 /// Parse a standalone SQL expression, such as a computed-column formula.
@@ -42,9 +40,7 @@ pub fn parse(sql: &str, dialect: Dialect) -> Result<Statement> {
 /// # Ok::<(), sqlglot_rust::SqlglotError>(())
 /// ```
 pub fn parse_expression(sql: &str, dialect: Dialect) -> Result<Expr> {
-    Parser::new_with_bracket_identifiers(sql, is_tsql_family(dialect))?
-        .with_dialect(dialect)
-        .parse_complete_expression()
+    Parser::for_dialect(sql, dialect, false)?.parse_complete_expression()
 }
 
 /// Parse a standalone SQL data type using the same grammar as casts and
@@ -83,10 +79,7 @@ pub(crate) fn parse_schema_data_type(sql: &str, dialect: Dialect) -> Result<Data
 /// Returns a [`SqlglotError`](crate::errors::SqlglotError) if the input
 /// is not valid SQL.
 pub fn parse_with_comments(sql: &str, dialect: Dialect) -> Result<Statement> {
-    let mut parser =
-        Parser::new_with_comments_and_bracket_identifiers(sql, is_tsql_family(dialect))?
-            .with_dialect(dialect);
-    parser.parse_statement()
+    Parser::for_dialect(sql, dialect, true)?.parse_statement()
 }
 
 /// Parse a SQL string containing multiple statements separated by semicolons.
@@ -95,9 +88,7 @@ pub fn parse_with_comments(sql: &str, dialect: Dialect) -> Result<Statement> {
 ///
 /// Returns a [`SqlglotError`](crate::errors::SqlglotError) if parsing fails.
 pub fn parse_statements(sql: &str, dialect: Dialect) -> Result<Vec<Statement>> {
-    let mut parser =
-        Parser::new_with_bracket_identifiers(sql, is_tsql_family(dialect))?.with_dialect(dialect);
-    parser.parse_statements()
+    Parser::for_dialect(sql, dialect, false)?.parse_statements()
 }
 
 /// Parse multiple semicolon-separated SQL statements, preserving comments.
@@ -106,10 +97,7 @@ pub fn parse_statements(sql: &str, dialect: Dialect) -> Result<Vec<Statement>> {
 ///
 /// Returns a [`SqlglotError`](crate::errors::SqlglotError) if parsing fails.
 pub fn parse_statements_with_comments(sql: &str, dialect: Dialect) -> Result<Vec<Statement>> {
-    let mut parser =
-        Parser::new_with_comments_and_bracket_identifiers(sql, is_tsql_family(dialect))?
-            .with_dialect(dialect);
-    parser.parse_statements()
+    Parser::for_dialect(sql, dialect, true)?.parse_statements()
 }
 
 #[cfg(test)]
