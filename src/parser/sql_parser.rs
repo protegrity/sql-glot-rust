@@ -51,52 +51,22 @@ struct QueryTail {
 impl Parser {
     /// Create a new parser from a SQL string.
     pub fn new(sql: &str) -> Result<Self> {
-        let mut tokenizer = Tokenizer::new(sql);
-        let tokens = tokenizer.tokenize()?;
-        Ok(Self {
-            dialect: Dialect::Ansi,
-            tokens,
-            pos: 0,
-            preserve_comments: false,
-            pending_comments: Vec::new(),
-            unmodeled_syntax: 0,
-            set_operand: false,
-            strict_expression: false,
-        })
+        Self::from_tokenizer(Tokenizer::new(sql), Dialect::Ansi)
     }
 
     /// Create a new parser that preserves SQL comments in the AST.
     pub fn new_with_comments(sql: &str) -> Result<Self> {
-        let mut tokenizer = Tokenizer::with_comments(sql);
-        let tokens = tokenizer.tokenize()?;
-        Ok(Self {
-            dialect: Dialect::Ansi,
-            tokens,
-            pos: 0,
-            preserve_comments: true,
-            pending_comments: Vec::new(),
-            unmodeled_syntax: 0,
-            set_operand: false,
-            strict_expression: false,
-        })
+        Self::from_tokenizer(Tokenizer::with_comments(sql), Dialect::Ansi)
     }
 
     /// Create a new parser, forcing `[...]` to tokenize as bracket-quoted
     /// identifiers when `brackets_are_identifiers` is set (T-SQL / Fabric,
     /// which have no array syntax).
     pub fn new_with_bracket_identifiers(sql: &str, brackets_are_identifiers: bool) -> Result<Self> {
-        let mut tokenizer = Tokenizer::new(sql).with_bracket_identifiers(brackets_are_identifiers);
-        let tokens = tokenizer.tokenize()?;
-        Ok(Self {
-            dialect: Dialect::Ansi,
-            tokens,
-            pos: 0,
-            preserve_comments: false,
-            pending_comments: Vec::new(),
-            unmodeled_syntax: 0,
-            set_operand: false,
-            strict_expression: false,
-        })
+        Self::from_tokenizer(
+            Tokenizer::new(sql).with_bracket_identifiers(brackets_are_identifiers),
+            Dialect::Ansi,
+        )
     }
 
     /// Like [`Parser::new_with_bracket_identifiers`] but also preserves SQL
@@ -105,25 +75,35 @@ impl Parser {
         sql: &str,
         brackets_are_identifiers: bool,
     ) -> Result<Self> {
-        let mut tokenizer =
-            Tokenizer::with_comments(sql).with_bracket_identifiers(brackets_are_identifiers);
-        let tokens = tokenizer.tokenize()?;
+        Self::from_tokenizer(
+            Tokenizer::with_comments(sql).with_bracket_identifiers(brackets_are_identifiers),
+            Dialect::Ansi,
+        )
+    }
+
+    pub(crate) fn for_dialect(
+        sql: &str,
+        dialect: Dialect,
+        preserve_comments: bool,
+    ) -> Result<Self> {
+        let mut tokenizer = Tokenizer::new(sql)
+            .with_bracket_identifiers(crate::dialects::is_tsql_family(dialect))
+            .with_standard_strings(dialect == Dialect::Postgres);
+        tokenizer.preserve_comments = preserve_comments;
+        Self::from_tokenizer(tokenizer, dialect)
+    }
+
+    fn from_tokenizer(mut tokenizer: Tokenizer, dialect: Dialect) -> Result<Self> {
         Ok(Self {
-            dialect: Dialect::Ansi,
-            tokens,
+            dialect,
+            tokens: tokenizer.tokenize()?,
             pos: 0,
-            preserve_comments: true,
+            preserve_comments: tokenizer.preserve_comments,
             pending_comments: Vec::new(),
             unmodeled_syntax: 0,
             set_operand: false,
             strict_expression: false,
         })
-    }
-
-    /// Select expression precedence without changing the legacy constructors.
-    pub(crate) fn with_dialect(mut self, dialect: Dialect) -> Self {
-        self.dialect = dialect;
-        self
     }
 
     // ── Comment helpers ────────────────────────────────────────────

@@ -3306,13 +3306,13 @@ fn test_pg_to_tsql_timestamp_type() {
     );
 }
 
-// ── Change 5: String Concatenation → CONCAT() ──────────────────────────────
+// PostgreSQL text concatenation propagates NULL; SQL Server CONCAT does not.
 
 #[test]
 fn test_pg_to_tsql_concat_operator() {
     validate_with_dialect(
         "SELECT a || b FROM t",
-        "SELECT CONCAT(a, b) FROM t",
+        "SELECT (CAST(a AS NVARCHAR(MAX)) + CAST(b AS NVARCHAR(MAX))) FROM t",
         Dialect::Postgres,
         Dialect::Tsql,
     );
@@ -3322,8 +3322,36 @@ fn test_pg_to_tsql_concat_operator() {
 fn test_pg_to_tsql_concat_chain() {
     validate_with_dialect(
         "SELECT a || b || c FROM t",
-        "SELECT CONCAT(a, b, c) FROM t",
+        "SELECT (CAST(a AS NVARCHAR(MAX)) + CAST(b AS NVARCHAR(MAX)) + CAST(c AS NVARCHAR(MAX))) FROM t",
         Dialect::Postgres,
+        Dialect::Tsql,
+    );
+}
+
+#[test]
+fn test_pg_to_tsql_nullable_join_key() {
+    validate_with_dialect(
+        "SELECT a.id FROM a JOIN b ON a.prefix || a.code = b.code",
+        "SELECT a.id FROM a INNER JOIN b ON (CAST(a.prefix AS NVARCHAR(MAX)) + CAST(a.code AS NVARCHAR(MAX))) = b.code",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT NULL || 'x', '' || 'x'",
+        "SELECT (CAST(NULL AS VARCHAR(MAX)) + CAST('x' AS VARCHAR(MAX))), (CAST('' AS VARCHAR(MAX)) + CAST('x' AS VARCHAR(MAX)))",
+        Dialect::Postgres,
+        Dialect::Fabric,
+    );
+    validate_with_dialect(
+        "SELECT CONCAT(a, b) FROM t",
+        "SELECT CONCAT(a, b) FROM t",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+    validate_with_dialect(
+        "SELECT a || b FROM t",
+        "SELECT CONCAT(a, b) FROM t",
+        Dialect::Oracle,
         Dialect::Tsql,
     );
 }
@@ -3419,6 +3447,63 @@ fn test_pg_to_tsql_similar_to() {
         Dialect::Postgres,
         Dialect::Tsql,
     );
+    validate_with_dialect(
+        "SELECT x FROM t WHERE x NOT SIMILAR TO 'v!(%!)' ESCAPE '!'",
+        "SELECT x FROM t WHERE x NOT LIKE 'v(%)'",
+        Dialect::Postgres,
+        Dialect::Tsql,
+    );
+}
+
+#[test]
+fn test_pg_to_tsql_view_rejects_non_like_similar_patterns() {
+    for (pattern, escape) in [
+        ("'(alpha|beta)'", ""),
+        ("'[abc]+'", ""),
+        ("p", ""),
+        (r"'\d%'", ""),
+        ("'abc%'", " ESCAPE marker"),
+    ] {
+        let sql =
+            format!("CREATE VIEW v AS SELECT x FROM t WHERE x NOT SIMILAR TO {pattern}{escape}");
+        for target in [Dialect::Tsql, Dialect::Fabric] {
+            assert!(
+                matches!(
+                    transpile(&sql, Dialect::Postgres, target),
+                    Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("SIMILAR TO")
+                ),
+                "{sql} => {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_pg_to_tsql_ilike_preserves_literal_brackets_and_escape() {
+    for (predicate, expected) in [
+        ("ILIKE 'Box[12]%'", "LIKE LOWER('Box[[]12]%')"),
+        (r"NOT ILIKE '\_%'", "NOT LIKE LOWER('[_]%')"),
+        (r"ILIKE '\\_%'", r"LIKE LOWER('\_%')"),
+        (r"ILIKE E'\\_%'", "LIKE LOWER('[_]%')"),
+        ("ILIKE 'a!%!![b]' ESCAPE '!'", "LIKE LOWER('a[%]![[]b]')"),
+        (r"ILIKE '\_%' ESCAPE ''", r"LIKE LOWER('\_%')"),
+    ] {
+        validate_with_dialect(
+            &format!("SELECT x FROM a UNION SELECT x FROM b WHERE x {predicate}"),
+            &format!("SELECT x FROM a UNION SELECT x FROM b WHERE LOWER(x) {expected}"),
+            Dialect::Postgres,
+            Dialect::Tsql,
+        );
+    }
+    for predicate in ["ILIKE p", "ILIKE 'x%' ESCAPE marker", r"ILIKE 'x\'"] {
+        assert!(
+            matches!(
+                transpile(&format!("SELECT x FROM t WHERE x {predicate}"), Dialect::Postgres, Dialect::Tsql),
+                Err(SqlglotError::UnsupportedDialectFeature(message)) if message.contains("ILIKE")
+            ),
+            "{predicate}"
+        );
+    }
 }
 
 // ── Change 10: ARRAY → Error ────────────────────────────────────────────────
@@ -4811,6 +4896,128 @@ fn cr031_nested_filter_derived_table_tsql() {
         Dialect::Postgres,
         Dialect::Tsql,
     );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// The dialect walk covers nested query blocks and every expression slot.
+// `transform_statement` used to rewrite only the outermost `SELECT` list,
+// `WHERE`, `GROUP BY` and `HAVING`, so the source dialect's syntax survived
+// inside a derived table, a CTE, a subquery or an `ORDER BY` / `JOIN … ON`,
+// and the target engine then rejected it.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn transform_rewrites_every_query_block_and_expression_slot() {
+    let cases: &[(&str, Dialect, Dialect, &str)] = &[
+        // ── nested query blocks ──────────────────────────────────────────
+        // Derived table.
+        (
+            "SELECT * FROM (SELECT a FROM t WHERE a ILIKE 'x') s",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT * FROM (SELECT a FROM t WHERE LOWER(a) LIKE LOWER('x')) AS s",
+        ),
+        // CTE body.
+        (
+            "WITH c AS (SELECT a FROM t WHERE a ILIKE 'x') SELECT * FROM c",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "WITH c AS (SELECT a FROM t WHERE LOWER(a) LIKE LOWER('x')) SELECT * FROM c",
+        ),
+        // Correlated EXISTS.
+        (
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x ILIKE t.a)",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE LOWER(u.x) LIKE LOWER(t.a))",
+        ),
+        // IN (SELECT …).
+        (
+            "SELECT * FROM t WHERE id IN (SELECT id FROM u WHERE u.x ILIKE 'x')",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT * FROM t WHERE id IN (SELECT id FROM u WHERE LOWER(u.x) LIKE LOWER('x'))",
+        ),
+        // Scalar subquery in the projection.
+        (
+            "SELECT (SELECT a FROM u WHERE u.x ILIKE 'x') FROM t",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT (SELECT a FROM u WHERE LOWER(u.x) LIKE LOWER('x')) FROM t",
+        ),
+        // Set-operation branch.
+        (
+            "SELECT a FROM t UNION SELECT a FROM u WHERE a ILIKE 'x'",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT a FROM t UNION SELECT a FROM u WHERE LOWER(a) LIKE LOWER('x')",
+        ),
+        // ── every slot of the outermost block ────────────────────────────
+        // ORDER BY was skipped even at the top level.
+        (
+            "SELECT a FROM t ORDER BY a ILIKE 'x'",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT a FROM t ORDER BY LOWER(a) LIKE LOWER('x')",
+        ),
+        // So was JOIN … ON.
+        (
+            "SELECT * FROM a JOIN b ON a.x ILIKE b.y",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT * FROM a INNER JOIN b ON LOWER(a.x) LIKE LOWER(b.y)",
+        ),
+        // QUALIFY takes expressions like any other clause.
+        (
+            "SELECT a FROM t QUALIFY a ILIKE 'x'",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT a FROM t QUALIFY LOWER(a) LIKE LOWER('x')",
+        ),
+        // ── expression containers ────────────────────────────────────────
+        // CASE (and the other containers `transform_children_shallow` covers)
+        // was returned unchanged, so the ILIKE inside it reached MySQL intact.
+        (
+            "SELECT CASE WHEN a ILIKE 'x' THEN 1 ELSE 0 END FROM t",
+            Dialect::Postgres,
+            Dialect::Mysql,
+            "SELECT CASE WHEN LOWER(a) LIKE LOWER('x') THEN 1 ELSE 0 END FROM t",
+        ),
+        // The same walk reaches a FILTER predicate that is then lowered to CASE.
+        (
+            "SELECT SUM(x) FILTER (WHERE a ILIKE 'x') FROM t",
+            Dialect::Postgres,
+            Dialect::Tsql,
+            "SELECT SUM(CASE WHEN LOWER(a) LIKE LOWER('x') THEN x END) FROM t",
+        ),
+        // ── pagination at every depth ────────────────────────────────────
+        // A nested FETCH FIRST is normalized to the target's spelling, exactly
+        // as the outermost block's is.
+        (
+            "SELECT count(*) FROM (SELECT id FROM t FETCH FIRST 5 ROWS ONLY) x",
+            Dialect::Oracle,
+            Dialect::Postgres,
+            "SELECT COUNT(*) FROM (SELECT id FROM t LIMIT 5) AS x",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT id FROM t FETCH FIRST 5 ROWS ONLY) x",
+            Dialect::Oracle,
+            Dialect::Tsql,
+            "SELECT COUNT(*) FROM (SELECT TOP 5 id FROM t) AS x",
+        ),
+        // ── the no-op short circuit ──────────────────────────────────────
+        // `from == to` must stay a no-op: the walk would otherwise "normalize"
+        // constructs the dialect genuinely reads.
+        (
+            "SELECT * FROM (SELECT a FROM t WHERE a ILIKE 'x') s",
+            Dialect::Mysql,
+            Dialect::Mysql,
+            "SELECT * FROM (SELECT a FROM t WHERE a ILIKE 'x') AS s",
+        ),
+    ];
+    for &(sql, read, write, expected) in cases {
+        validate_with_dialect(sql, expected, read, write);
+    }
 }
 
 #[test]
@@ -7471,11 +7678,13 @@ fn minus_set_operator() {
             Dialect::Spark,
             "SELECT a FROM t WHERE b = 1 EXCEPT ALL SELECT a FROM u",
         ),
+        // The nested pagination is normalized to the target's spelling as
+        // well; only the operator is this test's subject.
         (
             "SELECT a FROM t MINUS (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
             Dialect::Oracle,
             Dialect::Postgres,
-            "SELECT a FROM t EXCEPT (SELECT a FROM u ORDER BY a FETCH FIRST 1 ROWS ONLY)",
+            "SELECT a FROM t EXCEPT (SELECT a FROM u ORDER BY a LIMIT 1)",
         ),
         // Oracle accepts EXCEPT only from 21c, so it gets MINUS.
         (

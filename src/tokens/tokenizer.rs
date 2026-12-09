@@ -59,6 +59,8 @@ pub struct Tokenizer {
     /// array syntax, so the context-free subscript heuristic would otherwise
     /// misparse `SELECT TOP 1 [col]` and implicit aliases like `x [col]`.
     brackets_are_identifiers: bool,
+    /// PostgreSQL standard-conforming strings keep backslashes literal.
+    standard_strings: bool,
 }
 
 impl Tokenizer {
@@ -73,6 +75,7 @@ impl Tokenizer {
             preserve_comments: false,
             prev_token_type: None,
             brackets_are_identifiers: false,
+            standard_strings: false,
         }
     }
 
@@ -87,6 +90,7 @@ impl Tokenizer {
             preserve_comments: true,
             prev_token_type: None,
             brackets_are_identifiers: false,
+            standard_strings: false,
         }
     }
 
@@ -96,6 +100,11 @@ impl Tokenizer {
     #[must_use]
     pub fn with_bracket_identifiers(mut self, on: bool) -> Self {
         self.brackets_are_identifiers = on;
+        self
+    }
+
+    pub(crate) fn with_standard_strings(mut self, on: bool) -> Self {
+        self.standard_strings = on;
         self
     }
 
@@ -626,7 +635,7 @@ impl Tokenizer {
             }
 
             // ── String literals ─────────────────────────────────────
-            '\'' => self.read_string(start, start_line, start_col),
+            '\'' => self.read_string(start, start_line, start_col, !self.standard_strings),
 
             // ── Numbers ─────────────────────────────────────────────
             c if c.is_ascii_digit() => self.read_number(start, start_line, start_col, c),
@@ -770,7 +779,13 @@ impl Tokenizer {
         }
     }
 
-    fn read_string(&mut self, start: usize, start_line: usize, start_col: usize) -> Result<Token> {
+    fn read_string(
+        &mut self,
+        start: usize,
+        start_line: usize,
+        start_col: usize,
+        backslash_escapes: bool,
+    ) -> Result<Token> {
         let mut value = String::new();
         loop {
             match self.advance() {
@@ -788,7 +803,7 @@ impl Tokenizer {
                         ));
                     }
                 }
-                Some('\\') => match self.peek() {
+                Some('\\') if backslash_escapes => match self.peek() {
                     Some('\\') => {
                         self.advance();
                         value.push('\\');
@@ -963,7 +978,8 @@ impl Tokenizer {
             && self.peek() == Some('\'')
         {
             self.advance(); // consume opening quote
-            let mut token = self.read_string(start, start_line, start_col)?;
+            let mut token =
+                self.read_string(start, start_line, start_col, !self.standard_strings)?;
             token.token_type = TokenType::NationalString;
             return Ok(token);
         }
@@ -984,7 +1000,7 @@ impl Tokenizer {
             && self.peek() == Some('\'')
         {
             self.advance();
-            return self.read_string(start, start_line, start_col);
+            return self.read_string(start, start_line, start_col, true);
         }
         // U&'...' — Unicode escape literal.
         if value.len() == 1
@@ -997,7 +1013,7 @@ impl Tokenizer {
         {
             self.advance(); // &
             self.advance(); // '
-            return self.read_string(start, start_line, start_col);
+            return self.read_string(start, start_line, start_col, true);
         }
 
         let token_type = Self::keyword_type(&value);

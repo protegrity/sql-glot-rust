@@ -525,6 +525,20 @@ transpile("SELECT * FROM t WHERE name ILIKE '%test%'", Dialect::Postgres, Dialec
 // => "SELECT * FROM t WHERE LOWER(name) LIKE LOWER('%test%')"
 ```
 
+When transpiling PostgreSQL `ILIKE` to T-SQL or Fabric, literal `[` characters
+and escaped wildcards are encoded for T-SQL `LIKE`. PostgreSQL's default
+backslash escape, a single literal `ESCAPE` character, and `ESCAPE ''` are
+recognized. Ordinary PostgreSQL string literals assume
+`standard_conforming_strings=on`; `E'...'` uses backslash escapes. A dynamic
+pattern or escape is rejected rather than interpreted
+using T-SQL wildcard rules. As with other string comparisons, case folding
+and collation depend on the target database.
+
+PostgreSQL text `||` uses string `+` on these targets so a null operand makes
+the whole result null. This assumes `CONCAT_NULL_YIELDS_NULL` is on, as it
+always is in SQL Server 2017 and later. Explicit `CONCAT()` keeps its original
+null-as-empty behavior.
+
 ### Identifier Quoting
 
 Quoted identifiers are automatically converted to the target dialect's style:
